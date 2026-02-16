@@ -72,78 +72,186 @@ menu "UVC Webcam Configuration"
                 H.264 maximum quantization parameter (higher = more compression).
     endmenu
 
-    menu "Ethernet / RTSP"
-        choice ETH_IP_MODE
-            prompt "Ethernet IP address mode"
-            default ETH_IP_STATIC
-            help
-                Select whether to use a static IP address or DHCP for Ethernet.
+    menu "Network Configuration"
 
-            config ETH_IP_STATIC
-                bool "Static IP"
-            config ETH_IP_DHCP
-                bool "DHCP"
-        endchoice
+        menu "Network Interfaces"
+            config NET_ETHERNET
+                bool "Enable Ethernet (IP101GR PHY)"
+                default y
+                help
+                    Enable Ethernet via the on-board IP101GR PHY (Olimex ESP32-P4-DevKit).
+                    Uses the internal EMAC with RMII interface.
 
-        config ETH_STATIC_IP
-            string "Static IP address"
-            default "192.168.0.200"
-            depends on ETH_IP_STATIC
-            help
-                Static IPv4 address for the Ethernet interface.
+            config NET_WIFI
+                bool "Enable WiFi (via ESP32-C6 SDIO)"
+                default n
+                help
+                    Enable WiFi STA mode via ESP32-C6 co-processor over SDIO.
+                    For boards like Waveshare ESP32-P4-WIFI6.
+                    Requires esp_hosted and esp_wifi_remote components.
+        endmenu
 
-        config ETH_STATIC_NETMASK
-            string "Netmask"
-            default "255.255.255.0"
-            depends on ETH_IP_STATIC
-            help
-                Subnet mask for the Ethernet interface.
+        menu "Ethernet Settings"
+            depends on NET_ETHERNET
 
-        config ETH_STATIC_GATEWAY
-            string "Gateway"
-            default "192.168.0.1"
-            depends on ETH_IP_STATIC
-            help
-                Default gateway for the Ethernet interface.
+            choice ETH_IP_MODE
+                prompt "Ethernet IP address mode"
+                default ETH_IP_STATIC
+                help
+                    Select whether to use a static IP address or DHCP for Ethernet.
 
-        config ETH_RTSP_PORT
-            int "RTSP server port"
-            default 554
-            range 1 65535
-            help
-                TCP port for the RTSP server.
+                config ETH_IP_STATIC
+                    bool "Static IP"
+                config ETH_IP_DHCP
+                    bool "DHCP"
+            endchoice
 
-        config RTSP_H264_BITRATE
-            int "RTSP H.264 bitrate (bps)"
-            default 8000000
-            range 500000 20000000
-            help
-                H.264 target bitrate for RTSP streaming.
-                Recommended: 4-8 Mbps for 1080p over 100Mbps Ethernet.
+            config ETH_STATIC_IP
+                string "Static IP address"
+                default "192.168.0.200"
+                depends on ETH_IP_STATIC
+                help
+                    Static IPv4 address for the Ethernet interface.
 
-        config RTSP_H264_I_PERIOD
-            int "RTSP H.264 I-frame period (GOP size)"
-            default 10
-            range 1 120
-            help
-                Frames between IDR frames for RTSP.
-                Lower = faster seek/channel-switch, higher = better compression.
-                10 = IDR every 333ms at 30fps (good latency/quality balance).
+            config ETH_STATIC_NETMASK
+                string "Netmask"
+                default "255.255.255.0"
+                depends on ETH_IP_STATIC
+                help
+                    Subnet mask for the Ethernet interface.
 
-        config RTSP_H264_MIN_QP
-            int "RTSP H.264 minimum QP"
-            default 20
-            range 0 51
-            help
-                Lower QP = higher quality IDR frames. 20 is good for 1080p.
+            config ETH_STATIC_GATEWAY
+                string "Gateway"
+                default "192.168.0.1"
+                depends on ETH_IP_STATIC
+                help
+                    Default gateway for the Ethernet interface.
+        endmenu
 
-        config RTSP_H264_MAX_QP
-            int "RTSP H.264 maximum QP"
-            default 38
-            range 0 51
-            help
-                Higher QP = more compression on P-frames.
-                38 preserves detail at 1080p. 50 is visibly blocky.
+        menu "WiFi Settings"
+            depends on NET_WIFI
+
+            config WIFI_SSID
+                string "WiFi SSID"
+                default "myssid"
+                help
+                    WiFi network name to connect to.
+
+            config WIFI_PASSWORD
+                string "WiFi Password"
+                default "mypassword"
+                help
+                    WiFi network password (WPA2-PSK).
+
+            choice WIFI_IP_MODE
+                prompt "WiFi IP address mode"
+                default WIFI_IP_DHCP
+                help
+                    Select whether to use a static IP address or DHCP for WiFi.
+
+                config WIFI_IP_STATIC
+                    bool "Static IP"
+                config WIFI_IP_DHCP
+                    bool "DHCP"
+            endchoice
+
+            config WIFI_STATIC_IP
+                string "Static IP address"
+                default "192.168.1.200"
+                depends on WIFI_IP_STATIC
+
+            config WIFI_STATIC_NETMASK
+                string "Netmask"
+                default "255.255.255.0"
+                depends on WIFI_IP_STATIC
+
+            config WIFI_STATIC_GATEWAY
+                string "Gateway"
+                default "192.168.1.1"
+                depends on WIFI_IP_STATIC
+        endmenu
+
+        menu "RTSP Streaming"
+            config ETH_RTSP_PORT
+                int "RTSP server port"
+                default 554
+                range 1 65535
+                help
+                    TCP port for the RTSP server.
+
+            config RTSP_H264_BITRATE
+                int "RTSP H.264 bitrate (bps)"
+                default 8000000
+                range 500000 20000000
+                help
+                    H.264 target bitrate for RTSP streaming.
+                    Recommended: 4-8 Mbps for 1080p over 100Mbps Ethernet.
+
+            config RTSP_H264_I_PERIOD
+                int "RTSP H.264 I-frame period (GOP size)"
+                default 10
+                range 1 120
+                help
+                    Frames between IDR frames for RTSP.
+                    Lower = faster seek/channel-switch, higher = better compression.
+                    10 = IDR every 333ms at 30fps (good latency/quality balance).
+
+            config RTSP_H264_MIN_QP
+                int "RTSP H.264 minimum QP"
+                default 20
+                range 0 51
+                help
+                    Lower QP = higher quality IDR frames. 20 is good for 1080p.
+
+            config RTSP_H264_MAX_QP
+                int "RTSP H.264 maximum QP"
+                default 38
+                range 0 51
+                help
+                    Higher QP = more compression on P-frames.
+                    38 preserves detail at 1080p. 50 is visibly blocky.
+        endmenu
+
+        menu "ONVIF"
+            config ONVIF_ENABLED
+                bool "Enable ONVIF Profile S"
+                default y
+                help
+                    Enable ONVIF device discovery and media service.
+                    Allows NVR/VMS clients (Blue Iris, Synology, ONVIF Device Manager)
+                    to auto-discover this camera and obtain the RTSP stream URI.
+
+            config ONVIF_HTTP_PORT
+                int "ONVIF HTTP port"
+                default 80
+                range 1 65535
+                depends on ONVIF_ENABLED
+                help
+                    HTTP port for ONVIF SOAP services.
+
+            config ONVIF_DEVICE_NAME
+                string "ONVIF device name"
+                default "ESP32-P4 Camera"
+                depends on ONVIF_ENABLED
+                help
+                    Human-readable device name reported via ONVIF.
+
+            config ONVIF_MANUFACTURER
+                string "ONVIF manufacturer"
+                default "Espressif"
+                depends on ONVIF_ENABLED
+                help
+                    Manufacturer name reported via ONVIF GetDeviceInformation.
+
+            config ONVIF_SNAPSHOT_ENABLED
+                bool "Enable ONVIF snapshot"
+                default y
+                depends on ONVIF_ENABLED
+                help
+                    Enable the /onvif/snapshot HTTP endpoint for single JPEG captures.
+                    Requires exclusive camera access — unavailable during UVC streaming.
+        endmenu
+
     endmenu
 
 endmenu

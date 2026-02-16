@@ -15,6 +15,7 @@
 
 #include "rtsp_server.h"
 #include "rtp_sender.h"
+#include "net_init.h"
 #include "uvc_streaming.h"
 #include "uvc_frame_config.h"
 #include "esp_log.h"
@@ -123,24 +124,7 @@ static int rtsp_get_cseq(const char *request)
     return atoi(p + 5);
 }
 
-/*
- * Get the local IP address of the Ethernet interface.
- * Returns "0.0.0.0" if not available.
- */
-static void get_local_ip(char *buf, size_t buflen)
-{
-    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
-    if (!netif) {
-        snprintf(buf, buflen, "0.0.0.0");
-        return;
-    }
-    esp_netif_ip_info_t ip_info;
-    if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
-        snprintf(buf, buflen, IPSTR, IP2STR(&ip_info.ip));
-    } else {
-        snprintf(buf, buflen, "0.0.0.0");
-    }
-}
+/* Use net_get_local_ip() from net_init.h — works for both Ethernet and WiFi */
 
 static int send_response(int fd, const char *resp)
 {
@@ -162,7 +146,7 @@ static void handle_options(int fd, int cseq)
 static void handle_describe(int fd, int cseq)
 {
     char local_ip[32];
-    get_local_ip(local_ip, sizeof(local_ip));
+    net_get_local_ip(local_ip, sizeof(local_ip));
 
     char sdp[512];
     int sdp_len = snprintf(sdp, sizeof(sdp),
@@ -572,4 +556,16 @@ esp_err_t rtsp_server_start(void *uvc_ctx)
              RTSP_PORT);
 
     return ESP_OK;
+}
+
+/* ---- Pause/resume for ONVIF snapshot ------------------------------------ */
+
+void rtsp_server_pause_self_capture(void)
+{
+    rtsp_server_notify_uvc_start();
+}
+
+void rtsp_server_resume_self_capture(void)
+{
+    rtsp_server_notify_uvc_stop();
 }

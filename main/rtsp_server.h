@@ -57,6 +57,21 @@ void rtsp_server_notify_uvc_start(void);
  */
 void rtsp_server_notify_uvc_stop(void);
 
+/**
+ * @brief Temporarily pause RTSP self-capture (e.g. for ONVIF snapshot)
+ *
+ * Blocks until self-capture has stopped (max ~500ms).
+ * Call rtsp_server_resume_self_capture() when done.
+ */
+void rtsp_server_pause_self_capture(void);
+
+/**
+ * @brief Resume RTSP self-capture after a pause
+ *
+ * Allows self-capture to restart if PLAY is active.
+ */
+void rtsp_server_resume_self_capture(void);
+
 #ifdef __cplusplus
 }
 #endif
