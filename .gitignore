@@ -5,3 +5,5 @@ managed_components/
 dependencies.lock
 .omc/
 .vscode/
+.cache/
+tools/bulk_ts_client
