@@ -7,7 +7,6 @@
 #pragma once
 
 #include "esp_err.h"
-#include "uvc_streaming.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,12 +15,13 @@ extern "C" {
 /**
  * @brief Start the performance monitor task
  *
- * Periodically logs CPU usage (per core), heap memory stats,
- * and USB streaming throughput to the serial console.
+ * Periodically (every 5s) logs CPU usage per core and heap memory stats
+ * to the serial console. Streaming stats are reported by bulk_streamer
+ * itself via the '?' command.
  *
- * @param stream_ctx  Pointer to the UVC stream context (for streaming counters)
+ * @return ESP_OK on success, ESP_FAIL if task creation fails
  */
-esp_err_t perf_monitor_start(uvc_stream_ctx_t *stream_ctx);
+esp_err_t perf_monitor_start(void);
 
 #ifdef __cplusplus
 }

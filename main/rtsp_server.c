@@ -5,19 +5,22 @@
  *
  * Minimal RTSP 1.0 server (RFC 2326) for H.264 streaming over RTP.
  *
- * Supports one client at a time with UDP unicast RTP transport.
- * Methods: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN.
+ * On this branch (feat/vendor-bulk-ts) the RTSP server is a frame_consumer_t
+ * registered with encoder_pipeline.  There is no self-capture loop.
  *
- * Self-capture mode: when no UVC stream is active, the RTSP server
- * drives the camera and H.264 encoder directly. When UVC starts,
- * RTSP yields the hardware and relies on feed_h264() from UVC.
+ * Lifecycle:
+ *   PLAY      → encoder_pipeline_attach(&s_rtsp_consumer)
+ *   TEARDOWN  → encoder_pipeline_detach(&s_rtsp_consumer)
+ *   disconnect → same as TEARDOWN
+ *
+ * The RTP sender task waits on s_rtsp.frame_ready (binary semaphore) which is
+ * given each time rtsp_on_h264() copies a new frame into the double-buffer.
  */
 
 #include "rtsp_server.h"
 #include "rtp_sender.h"
 #include "net_init.h"
-#include "uvc_streaming.h"
-#include "uvc_frame_config.h"
+#include "encoder_pipeline.h"
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -26,12 +29,10 @@
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
 #include "esp_netif.h"
-#include "linux/videodev2.h"
 
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/ioctl.h>
 
 static const char *TAG = "rtsp";
 
@@ -42,7 +43,7 @@ static const char *TAG = "rtsp";
 #define RTSP_STACK_SIZE     8192
 #define RTSP_TASK_PRIO      10
 
-/* Max H.264 frame size for RTSP copy buffer (256KB covers 1080p IDR frames) */
+/* Max H.264 frame size for RTSP copy buffer (256 KB covers 1080p IDR frames) */
 #define RTSP_FRAME_BUF_SIZE (256 * 1024)
 
 /* RTSP session state */
@@ -58,30 +59,31 @@ static struct {
     uint32_t      session_id;
     int           client_fd;
 
-    /* H.264 frame double-buffer for decoupling UVC and RTP paths */
+    /* H.264 frame double-buffer for decoupling encoder and RTP paths */
     uint8_t      *frame_buf;
     size_t        frame_len;
     SemaphoreHandle_t frame_ready;
     SemaphoreHandle_t frame_mutex;
 } s_rtsp;
 
-/* Self-capture: borrow UVC's camera + H.264 encoder when UVC is idle */
-static uvc_stream_ctx_t *s_uvc_ctx;
-static volatile bool      s_uvc_streaming;       /* true when UVC owns camera */
-static volatile bool      s_self_capture_active;  /* true while self-capture loop runs */
+/* ---- frame_consumer_t callback ------------------------------------------ */
 
-/* ---- H.264 frame feeding (from UVC pipeline) ---------------------------- */
-
-void rtsp_server_feed_h264(const uint8_t *data, size_t len)
+static void rtsp_on_h264(void *ctx,
+                         const uint8_t *h264, size_t len,
+                         bool keyframe, int64_t pts_us)
 {
+    (void)ctx;
+    (void)keyframe;
+    (void)pts_us;
+
     if (s_rtsp.state != RTSP_STATE_PLAYING || !s_rtsp.frame_buf) {
         return;
     }
 
-    /* Copy frame under mutex -- drop if mutex busy (non-blocking) */
+    /* Copy frame under mutex — drop if mutex busy (non-blocking) */
     if (xSemaphoreTake(s_rtsp.frame_mutex, 0) == pdTRUE) {
         size_t copy_len = (len > RTSP_FRAME_BUF_SIZE) ? RTSP_FRAME_BUF_SIZE : len;
-        memcpy(s_rtsp.frame_buf, data, copy_len);
+        memcpy(s_rtsp.frame_buf, h264, copy_len);
         s_rtsp.frame_len = copy_len;
         xSemaphoreGive(s_rtsp.frame_mutex);
 
@@ -91,28 +93,10 @@ void rtsp_server_feed_h264(const uint8_t *data, size_t len)
     /* else: RTP sender is busy with previous frame, drop this one */
 }
 
-/* ---- UVC coordination --------------------------------------------------- */
-
-void rtsp_server_notify_uvc_start(void)
-{
-    s_uvc_streaming = true;
-    /* Wait for self-capture to finish (max ~500ms, typically < 50ms) */
-    for (int i = 0; i < 50 && s_self_capture_active; i++) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    if (s_self_capture_active) {
-        ESP_LOGW(TAG, "Self-capture did not stop in time");
-    }
-}
-
-void rtsp_server_notify_uvc_stop(void)
-{
-    s_uvc_streaming = false;
-    /* Wake RTP sender so it can start self-capture if PLAYING */
-    if (s_rtsp.state == RTSP_STATE_PLAYING) {
-        xSemaphoreGive(s_rtsp.frame_ready);
-    }
-}
+static frame_consumer_t s_rtsp_consumer = {
+    .feed = rtsp_on_h264,
+    .ctx  = NULL,
+};
 
 /* ---- RTSP protocol helpers ---------------------------------------------- */
 
@@ -123,8 +107,6 @@ static int rtsp_get_cseq(const char *request)
     if (!p) return 0;
     return atoi(p + 5);
 }
-
-/* Use net_get_local_ip() from net_init.h — works for both Ethernet and WiFi */
 
 static int send_response(int fd, const char *resp)
 {
@@ -173,10 +155,6 @@ static void handle_describe(int fd, int cseq)
     send_response(fd, resp);
 }
 
-/*
- * Parse "Transport:" header to extract client_port.
- * Example: Transport: RTP/AVP;unicast;client_port=5000-5001
- */
 static uint16_t parse_client_port(const char *request)
 {
     const char *p = strstr(request, "client_port=");
@@ -197,13 +175,11 @@ static void handle_setup(int fd, int cseq, const char *request,
         return;
     }
 
-    /* Configure RTP destination */
     rtp_session_set_dest(&s_rtsp.rtp, client_addr->sin_addr.s_addr, client_port);
 
     s_rtsp.session_id = esp_random();
     s_rtsp.state = RTSP_STATE_READY;
 
-    /* Get the local RTP port (ephemeral, assigned by OS) */
     struct sockaddr_in local;
     socklen_t local_len = sizeof(local);
     getsockname(s_rtsp.rtp.sock_fd, (struct sockaddr *)&local, &local_len);
@@ -239,6 +215,12 @@ static void handle_play(int fd, int cseq)
     rtp_session_start(&s_rtsp.rtp);
     s_rtsp.state = RTSP_STATE_PLAYING;
 
+    /* Attach to encoder_pipeline — starts camera+encoder if not already running */
+    esp_err_t err = encoder_pipeline_attach(&s_rtsp_consumer);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "encoder_pipeline_attach failed: %s", esp_err_to_name(err));
+    }
+
     char resp[256];
     snprintf(resp, sizeof(resp),
              "RTSP/1.0 200 OK\r\n"
@@ -248,14 +230,15 @@ static void handle_play(int fd, int cseq)
              cseq, (unsigned long)s_rtsp.session_id);
     send_response(fd, resp);
 
-    /* Wake RTP sender to check for self-capture */
-    xSemaphoreGive(s_rtsp.frame_ready);
-
     ESP_LOGI(TAG, "PLAY: RTP streaming started");
 }
 
 static void handle_teardown(int fd, int cseq)
 {
+    if (s_rtsp.state == RTSP_STATE_PLAYING) {
+        encoder_pipeline_detach(&s_rtsp_consumer);
+    }
+
     rtp_session_stop(&s_rtsp.rtp);
     s_rtsp.state = RTSP_STATE_INIT;
 
@@ -269,91 +252,12 @@ static void handle_teardown(int fd, int cseq)
     ESP_LOGI(TAG, "TEARDOWN: session ended");
 }
 
-/* ---- Self-capture: independent camera -> H.264 -> RTP loop -------------- */
-
-/*
- * Runs when RTSP is PLAYING and no UVC stream is active.
- * Borrows the shared camera and H.264 encoder from the UVC context.
- * Exits when state changes or UVC claims the hardware.
- */
-static void self_capture_loop(void)
-{
-    camera_ctx_t  *cam = &s_uvc_ctx->camera;
-    encoder_ctx_t *enc = &s_uvc_ctx->h264_enc;
-
-    /* Start camera in YUV420 mode (H.264 encoder input format) */
-    if (camera_start(cam, CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT,
-                     V4L2_PIX_FMT_YUV420) != ESP_OK) {
-        ESP_LOGE(TAG, "Self-capture: camera start failed");
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        return;
-    }
-
-    /* Set RTSP-appropriate H.264 params BEFORE encoder_start (which sets
-     * them before STREAMON). UVC uses defaults (all-IDR), RTSP uses its own
-     * Kconfig values tuned for Ethernet streaming quality/latency. */
-    enc->h264_i_period = CONFIG_RTSP_H264_I_PERIOD;
-    enc->h264_bitrate  = CONFIG_RTSP_H264_BITRATE;
-    enc->h264_min_qp   = CONFIG_RTSP_H264_MIN_QP;
-    enc->h264_max_qp   = CONFIG_RTSP_H264_MAX_QP;
-
-    if (encoder_start(enc, CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT,
-                      V4L2_PIX_FMT_YUV420) != ESP_OK) {
-        ESP_LOGE(TAG, "Self-capture: H.264 encoder start failed");
-        camera_stop(cam);
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        return;
-    }
-
-    s_self_capture_active = true;
-    ESP_LOGI(TAG, "Self-capture: 1080p H.264 streaming to RTP");
-
-    while (s_rtsp.state == RTSP_STATE_PLAYING && !s_uvc_streaming) {
-        uint32_t buf_idx, bytesused;
-        if (camera_dequeue(cam, &buf_idx, &bytesused) != ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-
-        uint8_t *enc_buf;
-        uint32_t enc_len;
-        esp_err_t ret = encoder_encode(enc, cam->cap_buffer[buf_idx],
-                                       bytesused, &enc_buf, &enc_len);
-        camera_enqueue(cam, buf_idx);
-
-        if (ret == ESP_OK && enc_len > 0) {
-            rtp_send_h264_frame(&s_rtsp.rtp, enc_buf, enc_len);
-
-            /* Re-queue encoder capture buffer for next encode */
-            struct v4l2_buffer qbuf = {
-                .index  = 0,
-                .type   = V4L2_BUF_TYPE_VIDEO_CAPTURE,
-                .memory = V4L2_MEMORY_MMAP,
-            };
-            ioctl(enc->m2m_fd, VIDIOC_QBUF, &qbuf);
-        }
-    }
-
-    encoder_stop(enc);
-    camera_stop(cam);
-
-    /* Reset H.264 params so UVC's next encoder_start uses defaults (all-IDR) */
-    enc->h264_i_period = 0;
-    enc->h264_bitrate  = 0;
-    enc->h264_min_qp   = 0;
-    enc->h264_max_qp   = 0;
-
-    s_self_capture_active = false;
-    ESP_LOGI(TAG, "Self-capture stopped");
-}
-
 /* ---- RTP sender task ---------------------------------------------------- */
 
 static void rtp_sender_task(void *arg)
 {
     ESP_LOGI(TAG, "RTP sender task started");
 
-    /* Temporary buffer for feed mode (avoid holding mutex during sendto) */
     uint8_t *send_buf = heap_caps_malloc(RTSP_FRAME_BUF_SIZE, MALLOC_CAP_SPIRAM);
     if (!send_buf) {
         ESP_LOGE(TAG, "Failed to allocate RTP send buffer");
@@ -368,19 +272,7 @@ static void rtp_sender_task(void *arg)
             continue;
         }
 
-        /*
-         * Self-capture mode: UVC is idle, drive camera + encoder directly.
-         * Returns when state changes or UVC claims the hardware.
-         */
-        if (!s_uvc_streaming && s_uvc_ctx) {
-            self_capture_loop();
-            continue;
-        }
-
-        /*
-         * Feed mode: UVC is streaming H.264, frames arrive via feed_h264().
-         * Wait for the next frame or timeout to re-check state.
-         */
+        /* Wait for a frame from rtsp_on_h264() or timeout to re-check state */
         if (xSemaphoreTake(s_rtsp.frame_ready, pdMS_TO_TICKS(1000)) != pdTRUE) {
             continue;
         }
@@ -421,7 +313,6 @@ static void handle_client(int client_fd, struct sockaddr_in *client_addr)
              ((uint8_t *)&client_addr->sin_addr.s_addr)[3],
              ntohs(client_addr->sin_port));
 
-    /* Set TCP receive timeout */
     struct timeval tv = { .tv_sec = 60, .tv_usec = 0 };
     setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
@@ -459,7 +350,10 @@ static void handle_client(int client_fd, struct sockaddr_in *client_addr)
         }
     }
 
-    /* Clean up on disconnect */
+    /* Clean up on disconnect — detach if still playing */
+    if (s_rtsp.state == RTSP_STATE_PLAYING) {
+        encoder_pipeline_detach(&s_rtsp_consumer);
+    }
     rtp_session_stop(&s_rtsp.rtp);
     s_rtsp.state = RTSP_STATE_INIT;
     close(client_fd);
@@ -516,31 +410,26 @@ static void rtsp_server_task(void *arg)
 
 /* ---- Public API --------------------------------------------------------- */
 
-esp_err_t rtsp_server_start(void *uvc_ctx)
+esp_err_t rtsp_server_start(void)
 {
     memset(&s_rtsp, 0, sizeof(s_rtsp));
     s_rtsp.client_fd = -1;
     s_rtsp.state = RTSP_STATE_INIT;
 
-    s_uvc_ctx = (uvc_stream_ctx_t *)uvc_ctx;
-    s_uvc_streaming = false;
-    s_self_capture_active = false;
-
     /* Initialize RTP session */
     ESP_RETURN_ON_ERROR(rtp_session_init(&s_rtsp.rtp), TAG, "RTP init failed");
 
-    /* Allocate frame buffer in PSRAM (used in feed mode) */
+    /* Allocate frame buffer in PSRAM */
     s_rtsp.frame_buf = heap_caps_malloc(RTSP_FRAME_BUF_SIZE, MALLOC_CAP_SPIRAM);
     ESP_RETURN_ON_FALSE(s_rtsp.frame_buf, ESP_ERR_NO_MEM, TAG,
                         "Frame buffer alloc failed (%d bytes)", RTSP_FRAME_BUF_SIZE);
 
-    /* Create synchronization primitives */
     s_rtsp.frame_ready = xSemaphoreCreateBinary();
     s_rtsp.frame_mutex = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_rtsp.frame_ready && s_rtsp.frame_mutex,
                         ESP_ERR_NO_MEM, TAG, "Semaphore create failed");
 
-    /* Start RTP sender task (increased stack for self-capture) */
+    /* Start RTP sender task */
     BaseType_t ret = xTaskCreate(rtp_sender_task, "rtp_sender",
                                   8192, NULL, RTSP_TASK_PRIO, NULL);
     ESP_RETURN_ON_FALSE(ret == pdPASS, ESP_ERR_NO_MEM, TAG,
@@ -552,20 +441,7 @@ esp_err_t rtsp_server_start(void *uvc_ctx)
     ESP_RETURN_ON_FALSE(ret == pdPASS, ESP_ERR_NO_MEM, TAG,
                         "RTSP server task create failed");
 
-    ESP_LOGI(TAG, "RTSP server started (port %d, self-capture enabled)",
-             RTSP_PORT);
+    ESP_LOGI(TAG, "RTSP server started (port %d)", RTSP_PORT);
 
     return ESP_OK;
-}
-
-/* ---- Pause/resume for ONVIF snapshot ------------------------------------ */
-
-void rtsp_server_pause_self_capture(void)
-{
-    rtsp_server_notify_uvc_start();
-}
-
-void rtsp_server_resume_self_capture(void)
-{
-    rtsp_server_notify_uvc_stop();
 }

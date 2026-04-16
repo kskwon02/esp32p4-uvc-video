@@ -33,43 +33,40 @@ menu "UVC Webcam Configuration"
             default 5 if ISP_PROFILE_SHADE
     endmenu
 
-    menu "MJPEG Settings"
-        config UVC_JPEG_QUALITY
-            int "JPEG compression quality"
-            default 80
-            range 1 100
-            help
-                JPEG compression quality (1=worst, 100=best).
-    endmenu
-
-    menu "H.264 Settings"
-        config UVC_H264_BITRATE
+    menu "Bulk H.264 Streaming"
+        config BULK_H264_BITRATE
             int "H.264 bitrate (bps)"
-            default 1000000
-            range 25000 2500000
+            default 3000000
+            range 500000 25000000
             help
-                H.264 encoder target bitrate in bits per second.
+                H.264 encoder target bitrate for USB bulk streaming (bps).
+                3 Mbps default is tuned for the Python host tool (pyusb sync reads);
+                bump to 15-20 Mbps with a C/libusb async host (reference project
+                peaks ~38 MB/s = 300 Mbps on bulk). Higher bitrates produce larger
+                IDR frames that overflow the 65 KB TX FIFO if the host can't drain
+                in time.
 
-        config UVC_H264_I_PERIOD
-            int "H.264 I-frame period"
+        config BULK_H264_I_PERIOD
+            int "I-frame period (frames)"
             default 30
             range 1 120
             help
-                Number of frames between I-frames.
+                Number of frames between IDR frames (GOP size).
+                30 = IDR every 1 second at 30fps.
 
-        config UVC_H264_MIN_QP
-            int "H.264 minimum QP"
-            default 25
+        config BULK_H264_MIN_QP
+            int "Min QP"
+            default 18
             range 0 51
             help
-                H.264 minimum quantization parameter (lower = better quality).
+                Minimum quantization parameter (lower = better quality, higher bitrate).
 
-        config UVC_H264_MAX_QP
-            int "H.264 maximum QP"
-            default 50
+        config BULK_H264_MAX_QP
+            int "Max QP"
+            default 40
             range 0 51
             help
-                H.264 maximum quantization parameter (higher = more compression).
+                Maximum quantization parameter (higher = more compression).
     endmenu
 
     menu "Network Configuration"

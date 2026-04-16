@@ -5,6 +5,10 @@
  *
  * ONVIF Profile S service: HTTP SOAP handlers + WS-Discovery.
  * Allows NVR/VMS clients to auto-discover the camera and get stream URIs.
+ *
+ * Note: ONVIF snapshot (CONFIG_ONVIF_SNAPSHOT_ENABLED) is disabled on this
+ * branch. The encoder is dedicated to bulk/RTSP streaming and cannot switch
+ * formats at runtime without stopping the pipeline.
  */
 
 #pragma once
@@ -22,10 +26,9 @@ extern "C" {
  * for ONVIF device and media services, plus a WS-Discovery responder
  * on UDP multicast port 3702.
  *
- * @param uvc_ctx  Pointer to uvc_stream_ctx_t (for snapshot access)
  * @return ESP_OK on success
  */
-esp_err_t onvif_server_start(void *uvc_ctx);
+esp_err_t onvif_server_start(void);
 
 #ifdef __cplusplus
 }

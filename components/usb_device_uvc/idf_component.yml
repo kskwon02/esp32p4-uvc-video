@@ -1,3 +1,0 @@
-dependencies:
-  idf: ">=5.4"
-  espressif/tinyusb: ">=0.15.0"

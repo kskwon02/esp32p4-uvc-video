@@ -1,5 +1,6 @@
 dependencies:
   idf: ">=5.4"
+  espressif/esp_tinyusb: "^1"
   esp_video:
     version: "*"
     override_path: "../../esp-video-components/esp_video"
@@ -9,6 +10,3 @@ dependencies:
   esp_ipa:
     version: "*"
     override_path: "../../esp-video-components/esp_ipa"
-  usb_device_uvc:
-    version: "*"
-    override_path: "../components/usb_device_uvc"

@@ -1,0 +1,57 @@
+/* encoder_pipeline.h — Free-running camera→H.264 encoder task with
+ * consumer fan-out via frame_consumer_t callbacks.
+ *
+ * Architecture:
+ *   encoder_pipeline_init()   — opens camera_ctx_t + encoder_ctx_t (H.264).
+ *   encoder_pipeline_attach() — adds a consumer; first attach starts camera+encoder.
+ *   encoder_pipeline_detach() — removes a consumer; last detach stops camera+encoder.
+ *
+ * The pipeline task runs on CPU0 at priority 23 and calls each registered
+ * consumer's feed() with every encoded H.264 Annex-B access unit.
+ *
+ * Camera always captures 1920x1080 YUV420 — no crop path needed on this branch.
+ */
+
+#pragma once
+
+#include "esp_err.h"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+/* Sensor native resolution (replaces uvc_frame_config.h for this branch) */
+#define CAMERA_CAPTURE_WIDTH   1920
+#define CAMERA_CAPTURE_HEIGHT  1080
+
+/* Callback invoked by the pipeline task for every encoded H.264 access unit.
+ *   ctx       — opaque pointer supplied at attach time
+ *   h264      — Annex-B H.264 bytes (valid only for duration of this call)
+ *   len       — byte count
+ *   keyframe  — true if AU starts with an IDR NAL (type 5)
+ *   pts_us    — esp_timer_get_time() value captured at camera dequeue
+ */
+typedef void (*frame_consumer_feed_fn)(void *ctx,
+                                       const uint8_t *h264, size_t len,
+                                       bool keyframe, int64_t pts_us);
+
+typedef struct frame_consumer {
+    frame_consumer_feed_fn feed;
+    void *ctx;
+} frame_consumer_t;
+
+/* One-time init: opens camera device and H.264 encoder, creates the pipeline
+ * task.  The task blocks on a semaphore until the first consumer attaches.
+ * Call once from app_main before any attach(). */
+esp_err_t encoder_pipeline_init(void);
+
+/* Register a consumer.
+ * First attach (refcount 0→1) starts the camera + encoder.
+ * Subsequent attaches add to the fan-out list without restarting hardware.
+ * Returns ESP_ERR_NO_MEM if the consumer array is full (max 4 consumers). */
+esp_err_t encoder_pipeline_attach(const frame_consumer_t *c);
+
+/* Unregister a consumer.
+ * Last detach (refcount 1→0) stops camera + encoder and the pipeline task
+ * blocks again until the next attach().
+ * No-op if the consumer was not found. */
+esp_err_t encoder_pipeline_detach(const frame_consumer_t *c);

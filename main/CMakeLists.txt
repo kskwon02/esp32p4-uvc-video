@@ -1,9 +1,26 @@
+# Apply TinyUSB patches after dep manager populates managed_components.
+set(PATCH_SCRIPT "${CMAKE_SOURCE_DIR}/../apply_tinyusb_patches.sh")
+if(NOT EXISTS "${PATCH_SCRIPT}")
+    set(PATCH_SCRIPT "${CMAKE_SOURCE_DIR}/apply_tinyusb_patches.sh")
+endif()
+if(EXISTS "${PATCH_SCRIPT}" AND EXISTS "${CMAKE_SOURCE_DIR}/managed_components")
+    execute_process(
+        COMMAND bash "${PATCH_SCRIPT}"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        RESULT_VARIABLE PATCH_RESULT
+    )
+    if(NOT PATCH_RESULT EQUAL 0)
+        message(WARNING "TinyUSB patch script exited non-zero (${PATCH_RESULT})")
+    endif()
+endif()
+
 set(srcs
     "app_main.c"
     "camera_pipeline.c"
     "encoder_manager.c"
-    "uvc_streaming.c"
-    "uvc_controls.c"
+    "encoder_pipeline.c"
+    "bulk_streamer.c"
+    "mpegts_mux.c"
     "perf_monitor.c"
     "net_init.c"
     "rtsp_server.c"
@@ -17,8 +34,7 @@ set(requires
     esp_hw_support
     esp_cam_sensor
     esp_video
-    espressif__tinyusb
-    usb_device_uvc
+    espressif__esp_tinyusb
     esp_eth
     esp_netif
     esp_event
