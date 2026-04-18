@@ -35,6 +35,7 @@
 #include "class/vendor/vendor_device.h"
 #include "mpegts_mux.h"
 #include "encoder_pipeline.h"
+#include "camera_pipeline.h"
 #include "bulk_streamer.h"
 #include "vendor_descriptors.h"
 
@@ -90,6 +91,8 @@ static volatile streamer_state_t s_state = STATE_IDLE;
 static volatile bool s_start_pending = false;
 static volatile bool s_stop_pending  = false;
 static volatile bool s_stats_pending = false;
+static volatile bool s_cfg_pending   = false;
+static bulk_config_t s_pending_cfg;     /* staged under s_cfg_pending */
 
 /* Stats counters */
 static volatile uint64_t s_tx_bytes      = 0;
@@ -283,6 +286,14 @@ void IRAM_ATTR tud_vendor_rx_cb(uint8_t itf, uint8_t const *buffer, uint16_t buf
         case 'P': s_start_pending = true;  break;
         case 'X': s_stop_pending  = true;  break;
         case '?': s_stats_pending = true;  break;
+        case 'C':
+            /* Config packet: 1 byte 'C' + sizeof(bulk_config_t) bytes.
+             * Stage into s_pending_cfg; mgmt task applies in task context. */
+            if (bufsize >= 1 + sizeof(bulk_config_t) && !s_cfg_pending) {
+                memcpy(&s_pending_cfg, buffer + 1, sizeof(bulk_config_t));
+                s_cfg_pending = true;
+            }
+            break;
         default:  break;
     }
 }
@@ -308,6 +319,96 @@ void tud_umount_cb(void)
 }
 
 /*---------------------------------------------------------------------------
+ * Config application — task-context only. Reads s_pending_cfg (staged by
+ * the ISR rx_cb) and dispatches to the appropriate reconfigure path.
+ *
+ * Fallback strategy when a live encoder update is rejected:
+ *   detach the streaming consumer → pipeline stops hw → re-attach → pipeline
+ *   restarts hw with the stored params. The TS stream pauses ~100 ms and
+ *   emits fresh SPS/PPS on the first IDR; decoders resync cleanly.
+ *--------------------------------------------------------------------------*/
+
+static void apply_bulk_config(const bulk_config_t *cfg)
+{
+    /* ---- encoder knobs: try live, fall back to bounce ---- */
+    bool enc_change = (cfg->bitrate_bps != 0) || (cfg->i_period != 0) ||
+                      (cfg->min_qp != 0xFF)   || (cfg->max_qp != 0xFF);
+
+    if (enc_change) {
+        esp_err_t r = encoder_pipeline_set_params(
+            cfg->bitrate_bps, cfg->i_period, cfg->min_qp, cfg->max_qp);
+        if (r == ESP_ERR_NOT_SUPPORTED && s_state == STATE_STREAMING) {
+            ESP_LOGI(TAG, "bouncing pipeline to apply encoder params");
+            encoder_pipeline_detach(&s_consumer);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            encoder_pipeline_attach(&s_consumer);
+        }
+    }
+
+    /* ---- ISP profile preset (applies all six blocks at once) ---- */
+    if (cfg->isp_profile != -128) {
+        camera_apply_isp_profile(cfg->isp_profile);
+    }
+
+    /* ---- ISP individual knobs — override AFTER preset if specified ---- */
+
+    if (cfg->wb_enable != 0xFF) {
+        /* 0 for gain → keep current preset value (a zero gain is invalid anyway) */
+        float r = (cfg->wb_red_gain_x1000  != 0) ? cfg->wb_red_gain_x1000  / 1000.0f : 1.0f;
+        float b = (cfg->wb_blue_gain_x1000 != 0) ? cfg->wb_blue_gain_x1000 / 1000.0f : 1.0f;
+        camera_isp_set_wb(cfg->wb_enable != 0, r, b);
+    }
+
+    if (cfg->ccm_enable != 0xFF) {
+        float ccm9[9] = {0};
+        bool all_zero = true;
+        for (int i = 0; i < 9; i++) {
+            ccm9[i] = cfg->ccm_x1000[i] / 1000.0f;
+            if (cfg->ccm_x1000[i] != 0) all_zero = false;
+        }
+        /* All zeros → identity so the caller can disable via enable=0 without
+         * sending a real matrix */
+        if (all_zero) {
+            ccm9[0] = ccm9[4] = ccm9[8] = 1.0f;
+        }
+        camera_isp_set_ccm(cfg->ccm_enable != 0, ccm9);
+    }
+
+    if (cfg->gamma_enable != 0xFF) {
+        bool all_zero = true;
+        for (int i = 0; i < 16; i++) if (cfg->gamma_y[i] != 0) { all_zero = false; break; }
+        if (!all_zero) {
+            camera_isp_set_gamma(cfg->gamma_enable != 0, cfg->gamma_y);
+        } else {
+            /* enable flag changed but no y curve provided — use a linear
+             * fallback so the driver has valid points to work with */
+            static const uint8_t linear_y[16] = {
+                16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,255
+            };
+            camera_isp_set_gamma(cfg->gamma_enable != 0, linear_y);
+        }
+    }
+
+    if (cfg->sharpen_enable != 0xFF) {
+        uint8_t ht = (cfg->sharpen_h_thresh != 0xFF) ? cfg->sharpen_h_thresh : 40;
+        uint8_t lt = (cfg->sharpen_l_thresh != 0xFF) ? cfg->sharpen_l_thresh : 10;
+        float hc = (cfg->sharpen_h_coeff_x100 != 0) ? cfg->sharpen_h_coeff_x100 / 100.0f : 1.5f;
+        float mc = (cfg->sharpen_m_coeff_x100 != 0) ? cfg->sharpen_m_coeff_x100 / 100.0f : 0.5f;
+        camera_isp_set_sharpen(cfg->sharpen_enable != 0, ht, lt, hc, mc);
+    }
+
+    if (cfg->bf_enable != 0xFF) {
+        uint8_t lvl = (cfg->bf_level != 0xFF) ? cfg->bf_level : 8;
+        camera_isp_set_bf(cfg->bf_enable != 0, lvl);
+    }
+
+    if (cfg->demosaic_enable != 0xFF) {
+        float gr = (cfg->demosaic_grad_ratio_x100 != 0) ? cfg->demosaic_grad_ratio_x100 / 100.0f : 1.0f;
+        camera_isp_set_demosaic(cfg->demosaic_enable != 0, gr);
+    }
+}
+
+/*---------------------------------------------------------------------------
  * Management task
  *--------------------------------------------------------------------------*/
 
@@ -318,6 +419,18 @@ static void bulk_streamer_task(void *arg)
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1));
+
+        /* Drain the RX FIFO. rx_cb already consumed the command byte(s) from
+         * ep_buf, but TinyUSB's default stream path also copies the same
+         * bytes into tu_fifo. If we don't empty it, the FIFO fills and the
+         * OUT endpoint can't re-arm → subsequent host writes time out. */
+        if (tud_vendor_mounted() && tud_vendor_available() > 0) {
+            static uint8_t drain_buf[64];
+            while (tud_vendor_available() > 0) {
+                uint32_t n = tud_vendor_read(drain_buf, sizeof(drain_buf));
+                if (n == 0) break;
+            }
+        }
 
         /* Play */
         if (s_start_pending) {
@@ -352,6 +465,14 @@ static void bulk_streamer_task(void *arg)
                               " frames, dropped %" PRIu64 " frames / %" PRIu64 " B)",
                          s_tx_bytes, s_frame_count, s_drop_frames, s_drop_bytes);
             }
+        }
+
+        /* Config */
+        if (s_cfg_pending) {
+            s_cfg_pending = false;
+            /* Snapshot then apply — avoids a second rx overwriting mid-apply */
+            bulk_config_t snap = s_pending_cfg;
+            apply_bulk_config(&snap);
         }
 
         /* Stats */

@@ -20,7 +20,9 @@
  */
 
 #include <sys/ioctl.h>
+#include <errno.h>
 #include "linux/videodev2.h"
+#include "linux/v4l2-controls.h"
 #include "encoder_pipeline.h"
 #include "camera_pipeline.h"
 #include "encoder_manager.h"
@@ -31,7 +33,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
-#include "linux/videodev2.h"
 #include <string.h>
 
 static const char *TAG = "enc_pipeline";
@@ -62,6 +63,12 @@ static SemaphoreHandle_t s_mutex;
 static SemaphoreHandle_t s_run_sem;
 
 static bool s_hw_running;  /* true when camera+encoder have been started */
+
+/* Runtime encoder params (seeded from Kconfig, mutable via set_params). */
+static uint32_t s_enc_bitrate  = CONFIG_BULK_H264_BITRATE;
+static uint16_t s_enc_i_period = CONFIG_BULK_H264_I_PERIOD;
+static uint8_t  s_enc_min_qp   = CONFIG_BULK_H264_MIN_QP;
+static uint8_t  s_enc_max_qp   = CONFIG_BULK_H264_MAX_QP;
 
 /*---------------------------------------------------------------------------
  * Keyframe detection
@@ -94,11 +101,11 @@ static bool is_keyframe(const uint8_t *buf, size_t len)
 
 static esp_err_t hw_start(void)
 {
-    /* Set H.264 params from Kconfig before encoder_start() applies them */
-    s_enc.h264_bitrate  = CONFIG_BULK_H264_BITRATE;
-    s_enc.h264_i_period = CONFIG_BULK_H264_I_PERIOD;
-    s_enc.h264_min_qp   = CONFIG_BULK_H264_MIN_QP;
-    s_enc.h264_max_qp   = CONFIG_BULK_H264_MAX_QP;
+    /* Set H.264 params from runtime state (seeded by Kconfig, mutable) */
+    s_enc.h264_bitrate  = (int)s_enc_bitrate;
+    s_enc.h264_i_period = (int)s_enc_i_period;
+    s_enc.h264_min_qp   = (int)s_enc_min_qp;
+    s_enc.h264_max_qp   = (int)s_enc_max_qp;
 
     esp_err_t ret = camera_start(&s_cam,
                                  CAMERA_CAPTURE_WIDTH,
@@ -120,10 +127,10 @@ static esp_err_t hw_start(void)
     }
 
     s_hw_running = true;
-    ESP_LOGI(TAG, "Pipeline started: %dx%d H.264 %dbps GOP=%d QP[%d-%d]",
+    ESP_LOGI(TAG, "Pipeline started: %dx%d H.264 %ubps GOP=%u QP[%u-%u]",
              CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT,
-             CONFIG_BULK_H264_BITRATE, CONFIG_BULK_H264_I_PERIOD,
-             CONFIG_BULK_H264_MIN_QP, CONFIG_BULK_H264_MAX_QP);
+             (unsigned)s_enc_bitrate, (unsigned)s_enc_i_period,
+             (unsigned)s_enc_min_qp, (unsigned)s_enc_max_qp);
     return ESP_OK;
 }
 
@@ -355,4 +362,65 @@ esp_err_t encoder_pipeline_detach(const frame_consumer_t *c)
     /* Pipeline task detects count==0 in its capture loop and stops hw itself */
 
     return ESP_OK;
+}
+
+/*---------------------------------------------------------------------------
+ * Runtime encoder reconfigure
+ *--------------------------------------------------------------------------*/
+
+esp_err_t encoder_pipeline_set_params(uint32_t bitrate_bps,
+                                      uint16_t i_period,
+                                      uint8_t min_qp,
+                                      uint8_t max_qp)
+{
+    /* Sentinel: 0 for bitrate/i_period, 0xFF for qp → keep current */
+    if (bitrate_bps != 0) s_enc_bitrate  = bitrate_bps;
+    if (i_period    != 0) s_enc_i_period = i_period;
+    if (min_qp    != 0xFF) s_enc_min_qp  = min_qp;
+    if (max_qp    != 0xFF) s_enc_max_qp  = max_qp;
+
+    ESP_LOGI(TAG, "set_params: bitrate=%u gop=%u qp[%u-%u]%s",
+             (unsigned)s_enc_bitrate, (unsigned)s_enc_i_period,
+             (unsigned)s_enc_min_qp,  (unsigned)s_enc_max_qp,
+             s_hw_running ? " (live)" : " (pending — not streaming)");
+
+    if (!s_hw_running) {
+        return ESP_OK;   /* will take effect at next hw_start() */
+    }
+
+    /* Try mild live reconfigure via VIDIOC_S_EXT_CTRLS. Many V4L2 M2M
+     * drivers accept these mid-stream; ESP_H264 status unknown but rejection
+     * is benign — we log and signal NOT_SUPPORTED so the caller can decide
+     * whether to bounce (detach+attach forces a clean hw cycle). */
+    struct v4l2_ext_control ctrls_arr[] = {
+        { .id = V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, .value = (int)s_enc_i_period },
+        { .id = V4L2_CID_MPEG_VIDEO_BITRATE,       .value = (int)s_enc_bitrate },
+        { .id = V4L2_CID_MPEG_VIDEO_H264_MIN_QP,   .value = (int)s_enc_min_qp },
+        { .id = V4L2_CID_MPEG_VIDEO_H264_MAX_QP,   .value = (int)s_enc_max_qp },
+    };
+    struct v4l2_ext_controls ext = {
+        .ctrl_class = V4L2_CID_CODEC_CLASS,
+        .count      = sizeof(ctrls_arr) / sizeof(ctrls_arr[0]),
+        .controls   = ctrls_arr,
+    };
+
+    if (ioctl(s_enc.m2m_fd, VIDIOC_S_EXT_CTRLS, &ext) == 0) {
+        ESP_LOGI(TAG, "live encoder reconfigure OK");
+        return ESP_OK;
+    }
+
+    ESP_LOGW(TAG, "live VIDIOC_S_EXT_CTRLS rejected (errno=%d); "
+                  "params stored — detach+attach required to apply cleanly", errno);
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+void encoder_pipeline_get_params(uint32_t *bitrate_bps,
+                                 uint16_t *i_period,
+                                 uint8_t *min_qp,
+                                 uint8_t *max_qp)
+{
+    if (bitrate_bps) *bitrate_bps = s_enc_bitrate;
+    if (i_period)    *i_period    = s_enc_i_period;
+    if (min_qp)      *min_qp      = s_enc_min_qp;
+    if (max_qp)      *max_qp      = s_enc_max_qp;
 }

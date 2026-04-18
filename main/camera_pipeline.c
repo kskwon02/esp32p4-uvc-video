@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -226,6 +227,148 @@ _Static_assert(sizeof(s_profiles) / sizeof(s_profiles[0]) == ISP_NUM_PROFILES,
                "s_profiles array size must match ISP_NUM_PROFILES");
 #define ISP_DEFAULT_PROFILE CONFIG_ISP_DEFAULT_PROFILE_INDEX
 
+/* Lazily open (and cache for process lifetime) the ISP device fd.
+ * The ISP driver resets controls on fd close, so we MUST keep it open. */
+static int isp_fd(void)
+{
+    if (s_isp_fd < 0) {
+        s_isp_fd = open(ESP_VIDEO_ISP1_DEVICE_NAME, O_RDWR);
+        if (s_isp_fd < 0) {
+            ESP_LOGW(TAG, "Cannot open ISP device %s", ESP_VIDEO_ISP1_DEVICE_NAME);
+        }
+    }
+    return s_isp_fd;
+}
+
+/* Kernel-side 3×3 Gaussian weighting used for sharpen + BF — fixed.
+ * Declared as plain int; copied element-wise into target struct fields
+ * (whose underlying storage width varies by ISP driver version). */
+static const int s_gauss_3x3[3][3] = { {1,2,1},{2,4,2},{1,2,1} };
+
+#define COPY_3X3(dst, src) do { \
+    for (int _i = 0; _i < 3; _i++) \
+        for (int _j = 0; _j < 3; _j++) \
+            (dst)[_i][_j] = (src)[_i][_j]; \
+} while (0)
+
+/* ---- Individual ISP runtime setters ---------------------------------- */
+
+void camera_isp_set_wb(bool enable, float red_gain, float blue_gain)
+{
+    int fd = isp_fd();
+    if (fd < 0) return;
+    esp_video_isp_wb_t wb = { .enable = enable, .red_gain = red_gain, .blue_gain = blue_gain };
+    struct v4l2_ext_control c = { .id = V4L2_CID_USER_ESP_ISP_WB, .size = sizeof(wb), .ptr = &wb };
+    struct v4l2_ext_controls ctrls = { .count = 1, .controls = &c };
+    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
+        ESP_LOGI(TAG, "ISP WB: %s R=%.3f B=%.3f", enable ? "on" : "off", red_gain, blue_gain);
+    } else {
+        ESP_LOGW(TAG, "ISP WB set failed (errno=%d)", errno);
+    }
+}
+
+void camera_isp_set_ccm(bool enable, const float ccm9[9])
+{
+    int fd = isp_fd();
+    if (fd < 0) return;
+    esp_video_isp_ccm_t ccm = { .enable = enable };
+    /* Row-major 3×3 copy */
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            ccm.matrix[i][j] = ccm9[i * 3 + j];
+    struct v4l2_ext_control c = { .id = V4L2_CID_USER_ESP_ISP_CCM, .size = sizeof(ccm), .ptr = &ccm };
+    struct v4l2_ext_controls ctrls = { .count = 1, .controls = &c };
+    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
+        ESP_LOGI(TAG, "ISP CCM: %s", enable ? "on (custom)" : "off");
+    } else {
+        ESP_LOGW(TAG, "ISP CCM set failed (errno=%d)", errno);
+    }
+}
+
+void camera_isp_set_gamma(bool enable, const uint8_t y[16])
+{
+    int fd = isp_fd();
+    if (fd < 0) return;
+    /* x-axis is driver-fixed: 16,32,...,240,255. See camera_pipeline.c comment.
+     * Caller supplies y values only. */
+    static const uint8_t x_fixed[16] = {
+        16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,255
+    };
+    esp_video_isp_gamma_t gamma = { .enable = enable };
+    for (int i = 0; i < 16; i++) {
+        gamma.points[i].x = x_fixed[i];
+        gamma.points[i].y = y[i];
+    }
+    struct v4l2_ext_control c = { .id = V4L2_CID_USER_ESP_ISP_GAMMA, .size = sizeof(gamma), .ptr = &gamma };
+    struct v4l2_ext_controls ctrls = { .count = 1, .controls = &c };
+    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
+        ESP_LOGI(TAG, "ISP gamma: %s", enable ? "on" : "off");
+    } else {
+        ESP_LOGW(TAG, "ISP gamma set failed (errno=%d)", errno);
+    }
+}
+
+void camera_isp_set_sharpen(bool enable,
+                            uint8_t h_thresh, uint8_t l_thresh,
+                            float h_coeff, float m_coeff)
+{
+    int fd = isp_fd();
+    if (fd < 0) return;
+    esp_video_isp_sharpen_t s = {
+        .enable = enable,
+        .h_thresh = h_thresh, .l_thresh = l_thresh,
+        .h_coeff = h_coeff,   .m_coeff = m_coeff,
+    };
+    COPY_3X3(s.matrix, s_gauss_3x3);
+    struct v4l2_ext_control c = { .id = V4L2_CID_USER_ESP_ISP_SHARPEN, .size = sizeof(s), .ptr = &s };
+    struct v4l2_ext_controls ctrls = { .count = 1, .controls = &c };
+    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
+        ESP_LOGI(TAG, "ISP sharpen: %s h_thresh=%u l_thresh=%u h_coeff=%.2f m_coeff=%.2f",
+                 enable ? "on" : "off", h_thresh, l_thresh, h_coeff, m_coeff);
+    } else {
+        ESP_LOGW(TAG, "ISP sharpen set failed (errno=%d)", errno);
+    }
+}
+
+void camera_isp_set_bf(bool enable, uint8_t level)
+{
+    int fd = isp_fd();
+    if (fd < 0) return;
+    if (level < 2)  level = 2;
+    if (level > 20) level = 20;
+    esp_video_isp_bf_t bf = { .enable = enable, .level = level };
+    COPY_3X3(bf.matrix, s_gauss_3x3);
+    struct v4l2_ext_control c = { .id = V4L2_CID_USER_ESP_ISP_BF, .size = sizeof(bf), .ptr = &bf };
+    struct v4l2_ext_controls ctrls = { .count = 1, .controls = &c };
+    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
+        ESP_LOGI(TAG, "ISP BF denoise: %s level=%u", enable ? "on" : "off", level);
+    } else {
+        ESP_LOGW(TAG, "ISP BF set failed (errno=%d)", errno);
+    }
+}
+
+void camera_isp_set_demosaic(bool enable, float grad_ratio)
+{
+    int fd = isp_fd();
+    if (fd < 0) return;
+    esp_video_isp_demosaic_t d = { .enable = enable, .gradient_ratio = grad_ratio };
+    struct v4l2_ext_control c = { .id = V4L2_CID_USER_ESP_ISP_DEMOSAIC, .size = sizeof(d), .ptr = &d };
+    struct v4l2_ext_controls ctrls = { .count = 1, .controls = &c };
+    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
+        ESP_LOGI(TAG, "ISP demosaic: %s grad_ratio=%.2f", enable ? "on" : "off", grad_ratio);
+    } else {
+        ESP_LOGW(TAG, "ISP demosaic set failed (errno=%d)", errno);
+    }
+}
+
+/* ---- Preset-based profile loader (delegates to the setters above) ---- */
+
+/* Default sRGB-like gamma curve, same y-values we used before in the inline
+ * profile code. Matches the x-pattern 16,32,...,240,255. */
+static const uint8_t s_gamma_srgb_y[16] = {
+    72, 99, 119, 136, 151, 164, 175, 186, 197, 206, 215, 224, 232, 240, 248, 255,
+};
+
 void camera_apply_isp_profile(int profile_idx)
 {
     if (profile_idx < 0) {
@@ -234,165 +377,28 @@ void camera_apply_isp_profile(int profile_idx)
         return;
     }
     if (profile_idx >= ISP_NUM_PROFILES) {
-        profile_idx = 0;   /* out-of-range → clamp to first calibrated profile */
+        profile_idx = 0;
     }
     const isp_color_profile_t *p = &s_profiles[profile_idx];
-
-    /* ISP controls go to the ISP device, not the CSI capture device.
-     * The fd is cached because the ISP driver resets controls when the
-     * fd is closed — so we keep it open for the lifetime of the process. */
-    if (s_isp_fd < 0) {
-        s_isp_fd = open(ESP_VIDEO_ISP1_DEVICE_NAME, O_RDWR);
-        if (s_isp_fd < 0) {
-            ESP_LOGW(TAG, "Cannot open ISP device %s, skipping color config",
-                     ESP_VIDEO_ISP1_DEVICE_NAME);
-            return;
-        }
-    }
-    int fd = s_isp_fd;
 
     ESP_LOGI(TAG, "Applying ISP profile [%d] '%s' via %s",
              profile_idx, p->name, ESP_VIDEO_ISP1_DEVICE_NAME);
 
-    /* Color Correction Matrix */
-    esp_video_isp_ccm_t ccm = { .enable = true };
-    memcpy(ccm.matrix, p->ccm, sizeof(p->ccm));
+    /* CCM: flatten the [3][3] into a [9] for the generic setter. */
+    float ccm9[9];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            ccm9[i * 3 + j] = p->ccm[i][j];
 
-    struct v4l2_ext_control ccm_ctrl = {
-        .id = V4L2_CID_USER_ESP_ISP_CCM, .size = sizeof(ccm), .ptr = &ccm,
-    };
-    struct v4l2_ext_controls ctrls = { .count = 1, .controls = &ccm_ctrl };
-    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
-        ESP_LOGI(TAG, "  CCM applied");
-    } else {
-        ESP_LOGW(TAG, "  CCM set failed");
-    }
+    camera_isp_set_ccm    (true, ccm9);
+    camera_isp_set_wb     (true, p->wb_red_gain, p->wb_blue_gain);
+    camera_isp_set_gamma  (true, s_gamma_srgb_y);
+    camera_isp_set_sharpen(true, 40, 10, 1.5f, 0.5f);
+    camera_isp_set_bf     (true, 8);
+    camera_isp_set_demosaic(true, 1.0f);
 
-    /* White Balance gains */
-    esp_video_isp_wb_t wb = {
-        .enable = true, .red_gain = p->wb_red_gain, .blue_gain = p->wb_blue_gain,
-    };
-
-    struct v4l2_ext_control wb_ctrl = {
-        .id = V4L2_CID_USER_ESP_ISP_WB, .size = sizeof(wb), .ptr = &wb,
-    };
-    ctrls.controls = &wb_ctrl;
-    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
-        ESP_LOGI(TAG, "  WB applied (R=%.2f B=%.2f)", wb.red_gain, wb.blue_gain);
-    } else {
-        ESP_LOGW(TAG, "  WB set failed");
-    }
-
-    /* Gamma Correction: sRGB-like curve (gamma ~2.2)
-     * x values must match esp_isp_gamma_fill_curve_points() pattern:
-     * - pt[0].x must be > 0 (x_prev starts at 0, validation: x_i > x_prev)
-     * - each x delta must be a power of 2 (delta & (delta-1) == 0)
-     * - pt[15].x must be exactly 255 (validated, then treated as 256 internally)
-     * Valid sequence: 16, 32, 48, ..., 240, 255 (deltas: all 16, last treated as 16) */
-    esp_video_isp_gamma_t gamma = {
-        .enable = true,
-        .points = {
-            { .x =  16, .y =  72 },
-            { .x =  32, .y =  99 },
-            { .x =  48, .y = 119 },
-            { .x =  64, .y = 136 },
-            { .x =  80, .y = 151 },
-            { .x =  96, .y = 164 },
-            { .x = 112, .y = 175 },
-            { .x = 128, .y = 186 },
-            { .x = 144, .y = 197 },
-            { .x = 160, .y = 206 },
-            { .x = 176, .y = 215 },
-            { .x = 192, .y = 224 },
-            { .x = 208, .y = 232 },
-            { .x = 224, .y = 240 },
-            { .x = 240, .y = 248 },
-            { .x = 255, .y = 255 },
-        },
-    };
-
-    struct v4l2_ext_control gamma_ctrl = {
-        .id = V4L2_CID_USER_ESP_ISP_GAMMA, .size = sizeof(gamma), .ptr = &gamma,
-    };
-    ctrls.controls = &gamma_ctrl;
-    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
-        ESP_LOGI(TAG, "  Gamma applied (sRGB ~2.2)");
-    } else {
-        ESP_LOGW(TAG, "  Gamma set failed");
-    }
-
-    /* Sharpening: moderate edge enhancement */
-    esp_video_isp_sharpen_t sharpen = {
-        .enable = true,
-        .h_thresh = 40,
-        .l_thresh = 10,
-        .h_coeff = 1.5f,
-        .m_coeff = 0.5f,
-        .matrix = {
-            { 1, 2, 1 },
-            { 2, 4, 2 },
-            { 1, 2, 1 },
-        },
-    };
-
-    struct v4l2_ext_control sharpen_ctrl = {
-        .id = V4L2_CID_USER_ESP_ISP_SHARPEN, .size = sizeof(sharpen), .ptr = &sharpen,
-    };
-    ctrls.controls = &sharpen_ctrl;
-    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
-        ESP_LOGI(TAG, "  Sharpen applied (moderate)");
-    } else {
-        ESP_LOGW(TAG, "  Sharpen set failed");
-    }
-
-    /* BF (Bayer Filter) Denoising: reduces sensor noise in raw Bayer domain.
-     * Level range [2, 20]; higher = more smoothing but also more detail loss.
-     * Matrix is a 3x3 Gaussian-like kernel for spatial weighting. */
-    esp_video_isp_bf_t bf = {
-        .enable = true,
-        .level = 8,
-        .matrix = {
-            { 1, 2, 1 },
-            { 2, 4, 2 },
-            { 1, 2, 1 },
-        },
-    };
-
-    struct v4l2_ext_control bf_ctrl = {
-        .id = V4L2_CID_USER_ESP_ISP_BF, .size = sizeof(bf), .ptr = &bf,
-    };
-    ctrls.controls = &bf_ctrl;
-    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
-        ESP_LOGI(TAG, "  BF denoise applied (level=%d)", bf.level);
-    } else {
-        ESP_LOGW(TAG, "  BF denoise set failed");
-    }
-
-    /* Demosaic: converts raw Bayer pattern to full RGB.
-     * gradient_ratio controls edge sensitivity — higher values preserve
-     * edges better but may introduce artifacts at very high settings. */
-    esp_video_isp_demosaic_t demosaic = {
-        .enable = true,
-        .gradient_ratio = 1.0f,
-    };
-
-    struct v4l2_ext_control demosaic_ctrl = {
-        .id = V4L2_CID_USER_ESP_ISP_DEMOSAIC, .size = sizeof(demosaic), .ptr = &demosaic,
-    };
-    ctrls.controls = &demosaic_ctrl;
-    if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls) == 0) {
-        ESP_LOGI(TAG, "  Demosaic applied (grad_ratio=%.1f)", demosaic.gradient_ratio);
-    } else {
-        ESP_LOGW(TAG, "  Demosaic set failed");
-    }
-
-    /*
-     * BLC (Black Level Correction): OV5647 calibrated at 1024 (10-bit).
-     * Not available in ESP-IDF v5.5.1 — the esp_isp_blc_*() functions
-     * don't exist yet.  The esp-video-components BLC wrapper compiles
-     * but returns ESP_ERR_NOT_SUPPORTED (0x106) at runtime.
-     * TODO: Enable when IDF adds BLC driver support.
-     */
+    /* BLC: OV5647 raw black level = 1024 (10-bit). esp_isp_blc_*() not
+     * present in IDF 5.5.1 — TODO when driver lands. */
 }
 
 esp_err_t camera_start(camera_ctx_t *ctx, uint32_t width, uint32_t height, uint32_t pixfmt)

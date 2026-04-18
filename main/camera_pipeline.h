@@ -8,6 +8,7 @@
 
 #include "esp_err.h"
 #include <stdint.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,11 +62,35 @@ esp_err_t camera_dequeue(camera_ctx_t *ctx, uint32_t *buf_index, uint32_t *bytes
 esp_err_t camera_enqueue(camera_ctx_t *ctx, uint32_t buf_index);
 
 /**
- * @brief Apply an ISP color profile (CCM + WB + gamma + sharpen)
+ * @brief Apply an ISP color profile (CCM + WB + gamma + sharpen + BF + demosaic)
  *
- * @param profile_idx  Profile index 0..ISP_NUM_PROFILES-1
+ * @param profile_idx  -1 = NEUTRAL (skip all overrides, driver defaults)
+ *                     0..ISP_NUM_PROFILES-1 = calibrated preset
  */
 void camera_apply_isp_profile(int profile_idx);
+
+/* ---- Individual ISP runtime setters (safe to call while streaming).
+ * All write via the cached ISP fd; changes take effect on next frame.
+ * Pass enable=false to disable a block. Pass NaN values? No — callers
+ * supply valid floats; sentinel logic lives in bulk_streamer.c. */
+
+void camera_isp_set_wb(bool enable, float red_gain, float blue_gain);
+
+/* 3×3 row-major matrix; coefficients typically in range -4..+4. */
+void camera_isp_set_ccm(bool enable, const float ccm[9]);
+
+/* 16-point curve. x[] is driver-fixed to {16,32,...240,255}; caller
+ * supplies only the 16 y values. */
+void camera_isp_set_gamma(bool enable, const uint8_t y_points[16]);
+
+void camera_isp_set_sharpen(bool enable,
+                            uint8_t h_thresh, uint8_t l_thresh,
+                            float h_coeff, float m_coeff);
+
+/* level: 2..20. Higher = more smoothing, more detail loss. */
+void camera_isp_set_bf(bool enable, uint8_t level);
+
+void camera_isp_set_demosaic(bool enable, float grad_ratio);
 
 #ifdef __cplusplus
 }

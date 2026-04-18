@@ -1,28 +1,72 @@
 /* bulk_streamer.h — USB vendor-class bulk MPEG-TS streamer public API
  *
- * Registers a TinyUSB vendor interface (class=0xFF) with:
- *   EP 0x01 OUT — 1-byte commands from host
- *   EP 0x81 IN  — MPEG-TS H.264 stream to host
+ * Commands on EP 0x01 OUT:
+ *   'P'                              — attach encoder, start TS stream on EP 0x81 IN
+ *   'X'                              — stop streaming, detach
+ *   '?'                              — one-line ASCII stats back on EP 0x81 IN
+ *   'C' + bulk_config_t (packed LE)  — runtime reconfigure (encoder + ISP)
  *
- * Usage:
- *   1. Call bulk_streamer_init() once from app_main after other subsystems.
- *   2. The module self-manages state based on host commands:
- *        'P' -> attach to encoder_pipeline, begin streaming
- *        'X' -> detach, stop streaming
- *        '?' -> send one-line stats on IN endpoint
- *   3. No further interaction needed; USB mount/unmount are handled internally.
+ * The 'C' command structure uses sentinel values to mean "leave this knob alone":
+ *   integer 0     for natural-0-means-default (bitrate, i_period, ccm[9],
+ *                 gamma_y[16], h/m_coeff_x100, grad_ratio_x100, wb_*_x1000)
+ *   integer 0xFF  for fields where 0 is a valid value (min_qp, max_qp,
+ *                 sharpen thresholds, bf_level, enable flags)
+ *   int8 -128     for isp_profile (so valid -1..5 remain usable)
+ *
+ * All multi-byte fields are little-endian (ESP32-P4 and x86 both native LE,
+ * no byte-swapping needed on the wire).
  */
 #pragma once
 #include "esp_err.h"
+#include <stdint.h>
 
-/*
- * Initialize the bulk streamer.
- *
- * Installs the TinyUSB driver (vendor class, NULL descriptors — driven by
- * Kconfig), creates the internal management task pinned to CPU1 at priority 24,
- * and arms the OUT endpoint for command reception.
- *
- * Must be called from task context (not ISR). Call once.
- * Returns ESP_OK on success, or propagates tinyusb_driver_install() error.
- */
+/* Applied verbatim into the ISP control descriptors — see camera_pipeline.c */
+typedef struct __attribute__((packed)) {
+    /* ---- encoder (mild reconfigure: live VIDIOC_S_EXT_CTRLS if possible) ---- */
+    uint32_t bitrate_bps;       /* 0 = keep */
+    uint16_t i_period;          /* 0 = keep */
+    uint8_t  min_qp;            /* 0xFF = keep (valid 0..51) */
+    uint8_t  max_qp;            /* 0xFF = keep */
+
+    /* ---- ISP preset selector (applies all-at-once when != -128) ---- */
+    int8_t   isp_profile;       /* -128 = keep, -1 = NEUTRAL, 0..5 = calibrated */
+
+    /* ---- ISP individual knobs — override applied AFTER preset ----
+     * Each block has an enable byte (0xFF = keep block entirely; 0 = disable;
+     * 1 = enable with the values that follow). When enable==1 and a value
+     * field is a sentinel, that single value is kept from the prior state. */
+
+    /* WB gains — units of 0.001 (1.234 → 1234) */
+    uint8_t  wb_enable;             /* 0xFF = keep, 0 = off, 1 = on */
+    uint16_t wb_red_gain_x1000;     /* 0 = keep (else gain = val/1000.0) */
+    uint16_t wb_blue_gain_x1000;    /* 0 = keep */
+
+    /* Color Correction Matrix — row-major 3×3, signed int16 × 0.001 */
+    uint8_t  ccm_enable;            /* 0xFF = keep */
+    int16_t  ccm_x1000[9];          /* all zero = keep */
+
+    /* Gamma — 16 y-values (x fixed at {16,32,...,240,255}) */
+    uint8_t  gamma_enable;          /* 0xFF = keep */
+    uint8_t  gamma_y[16];           /* all zero = keep */
+
+    /* Sharpen */
+    uint8_t  sharpen_enable;        /* 0xFF = keep */
+    uint8_t  sharpen_h_thresh;      /* 0xFF = keep */
+    uint8_t  sharpen_l_thresh;      /* 0xFF = keep */
+    uint16_t sharpen_h_coeff_x100;  /* 0 = keep (else val/100.0) */
+    uint16_t sharpen_m_coeff_x100;  /* 0 = keep */
+
+    /* BF (Bayer Filter) denoise */
+    uint8_t  bf_enable;             /* 0xFF = keep */
+    uint8_t  bf_level;              /* 0xFF = keep (valid 2..20) */
+
+    /* Demosaic */
+    uint8_t  demosaic_enable;           /* 0xFF = keep */
+    uint16_t demosaic_grad_ratio_x100;  /* 0 = keep */
+
+    uint8_t  reserved[3];            /* future-proofing; explicit tail padding */
+} bulk_config_t;
+
+_Static_assert(sizeof(bulk_config_t) == 65, "bulk_config_t must be exactly 65 bytes");
+
 esp_err_t bulk_streamer_init(void);

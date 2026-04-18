@@ -55,3 +55,26 @@ esp_err_t encoder_pipeline_attach(const frame_consumer_t *c);
  * blocks again until the next attach().
  * No-op if the consumer was not found. */
 esp_err_t encoder_pipeline_detach(const frame_consumer_t *c);
+
+/* Runtime-reconfigure the H.264 encoder parameters.
+ *
+ * Any sentinel value (0 for bitrate/i_period, 0xFF for qp) means "keep
+ * current". Remembered values are used for every subsequent hw start.
+ *
+ * If the pipeline is currently running, tries a mild live update via
+ * VIDIOC_S_EXT_CTRLS (bitrate / GOP / QP adjustable on many V4L2 M2M
+ * drivers mid-stream). On rejection, returns ESP_ERR_NOT_SUPPORTED and
+ * the caller should decide whether to bounce the pipeline (detach+attach)
+ * to force a clean reconfigure.
+ *
+ * If not running, just stores the values for the next hw_start(). */
+esp_err_t encoder_pipeline_set_params(uint32_t bitrate_bps,
+                                      uint16_t i_period,
+                                      uint8_t min_qp,
+                                      uint8_t max_qp);
+
+/* Current effective encoder params (for stats/UI feedback). */
+void encoder_pipeline_get_params(uint32_t *bitrate_bps,
+                                 uint16_t *i_period,
+                                 uint8_t *min_qp,
+                                 uint8_t *max_qp);
