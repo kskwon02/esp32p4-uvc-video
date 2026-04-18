@@ -228,8 +228,13 @@ _Static_assert(sizeof(s_profiles) / sizeof(s_profiles[0]) == ISP_NUM_PROFILES,
 
 void camera_apply_isp_profile(int profile_idx)
 {
-    if (profile_idx < 0 || profile_idx >= ISP_NUM_PROFILES) {
-        profile_idx = ISP_DEFAULT_PROFILE;
+    if (profile_idx < 0) {
+        ESP_LOGI(TAG, "ISP profile: NEUTRAL — no CCM/WB/gamma/sharpen/BF/demosaic "
+                      "overrides (driver defaults only)");
+        return;
+    }
+    if (profile_idx >= ISP_NUM_PROFILES) {
+        profile_idx = 0;   /* out-of-range → clamp to first calibrated profile */
     }
     const isp_color_profile_t *p = &s_profiles[profile_idx];
 

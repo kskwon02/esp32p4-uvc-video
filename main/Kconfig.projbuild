@@ -2,13 +2,20 @@ menu "UVC Webcam Configuration"
 
     menu "ISP Color Profile"
         choice ISP_DEFAULT_PROFILE_CHOICE
-            prompt "Default ISP color temperature profile"
-            default ISP_PROFILE_DAYLIGHT
+            prompt "Default ISP color profile applied at camera start"
+            default ISP_PROFILE_NEUTRAL
             help
-                Select the default ISP color correction profile applied at camera start.
-                Each profile contains a Color Correction Matrix and White Balance gains
-                tuned for a specific lighting condition (from RPi libcamera OV5647 calibration).
+                Neutral leaves the ISP at driver defaults — no CCM / WB / gamma /
+                sharpen / BF / demosaic overrides. Use this as a baseline for
+                perceptual tuning; any TUI/bulk-config changes layer on top.
 
+                The six numbered profiles apply CCM+WB gains calibrated for
+                specific color temperatures (from RPi libcamera OV5647 tuning),
+                plus a hand-picked sRGB-ish gamma + moderate sharpen + light BF
+                denoise.
+
+            config ISP_PROFILE_NEUTRAL
+                bool "Neutral (driver defaults, no overrides)"
             config ISP_PROFILE_TUNGSTEN
                 bool "Tungsten (2873K)"
             config ISP_PROFILE_INDOOR_WARM
@@ -25,6 +32,7 @@ menu "UVC Webcam Configuration"
 
         config ISP_DEFAULT_PROFILE_INDEX
             int
+            default -1 if ISP_PROFILE_NEUTRAL
             default 0 if ISP_PROFILE_TUNGSTEN
             default 1 if ISP_PROFILE_INDOOR_WARM
             default 2 if ISP_PROFILE_FLUORESCENT
