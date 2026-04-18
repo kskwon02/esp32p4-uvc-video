@@ -37,16 +37,21 @@ except ImportError:
 
 try:
     from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, QSize, QMutex
-    from PyQt6.QtGui import QAction, QFont, QPalette, QColor, QDoubleValidator
+    from PyQt6.QtGui import QAction, QFont, QPalette, QColor, QDoubleValidator, QTextCursor
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QGridLayout, QFormLayout, QLabel, QSlider, QSpinBox, QDoubleSpinBox,
         QCheckBox, QComboBox, QGroupBox, QPushButton, QTabWidget, QStatusBar,
-        QLineEdit, QMessageBox, QSizePolicy,
+        QLineEdit, QMessageBox, QSizePolicy, QPlainTextEdit, QDockWidget, QToolButton,
     )
 except ImportError:
     print("ERROR: PyQt6 not installed. Run: pip install PyQt6", file=sys.stderr)
     sys.exit(1)
+
+try:
+    import serial   # for /dev/ttyACM log tail
+except ImportError:
+    serial = None   # log view will be disabled
 
 
 # ---------------------------------------------------------------------------
@@ -217,21 +222,66 @@ class UsbLink:
 # Streaming worker — pulls EP_IN bytes, pipes to ffplay, counts bytes
 # ---------------------------------------------------------------------------
 
+def count_frames_in_ts(data: bytes) -> int:
+    """Count new-frame markers in an MPEG-TS chunk.
+
+    Scans each 188-byte TS packet: sync byte 0x47 at offset 0, then byte 1
+    carries the `payload_unit_start_indicator` (bit 6) and the top 5 bits
+    of the 13-bit PID. Byte 2 is the low 8 bits of PID. When PUSI=1 on our
+    video PID (0x0100) the packet starts a new PES — and we emit one PES
+    per H.264 access unit, so that's one frame.
+
+    Tolerates byte-stream misalignment: if we don't see 0x47 at the
+    expected offset, advance one byte and retry (happens rarely but TS
+    is designed to resync).
+    """
+    n = len(data)
+    cnt = 0
+    i = 0
+    while i + 2 < n:
+        if data[i] != 0x47:
+            i += 1
+            continue
+        pusi = (data[i + 1] >> 6) & 1
+        pid  = ((data[i + 1] & 0x1F) << 8) | data[i + 2]
+        if pusi and pid == 0x0100:
+            cnt += 1
+        i += 188
+    return cnt
+
+
 class StreamWorker(QThread):
     rx_rate = pyqtSignal(float)   # Mbps, emitted ~1 Hz
+    fps     = pyqtSignal(float)   # delivered fps, emitted ~1 Hz
+    total_rx = pyqtSignal(int, int)  # (total_bytes, total_frames) cumulative
 
     def __init__(self, link: UsbLink):
         super().__init__()
         self.link = link
         self.ffplay: Optional[subprocess.Popen] = None
         self.running = False
-        self.total_bytes = 0
+        self.total_bytes  = 0
+        self.total_frames = 0
 
     def start_ffplay(self):
-        """Spawn ffplay with low-latency flags reading from stdin."""
+        """Spawn ffplay with aggressive low-latency + fast-probe flags.
+
+        -probesize 32 / -analyzeduration 0 cut ffprobe's startup delay
+        from the default ~5 s to ~200 ms by letting it start decoding as
+        soon as it's seen PAT+PMT+SPS+PPS+IDR (one GOP header at most).
+        """
         self.ffplay = subprocess.Popen(
-            ["ffplay", "-fflags", "nobuffer", "-flags", "low_delay",
-             "-framedrop", "-f", "mpegts", "-i", "-"],
+            ["ffplay",
+             "-loglevel", "warning",
+             "-probesize", "32",
+             "-analyzeduration", "0",
+             "-fflags", "nobuffer+fastseek+flush_packets",
+             "-flags", "low_delay",
+             "-framedrop",
+             "-sync", "ext",
+             "-an",                       # no audio
+             "-window_title", "ESP32-P4 bulk H.264 stream",
+             "-f", "mpegts", "-i", "-"],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
 
@@ -245,38 +295,92 @@ class StreamWorker(QThread):
 
     def run(self):
         self.running = True
-        # Kick the firmware to start producing
         try:
             self.link.send_cmd(b'P')
         except Exception as e:
             print(f"send 'P' failed: {e}", file=sys.stderr)
 
-        last_t, last_bytes = time.time(), 0
+        last_t, last_bytes, last_frames = time.time(), 0, 0
         while self.running:
             try:
                 data = self.link.read_stream()
             except usb.core.USBError as e:
-                if e.errno == 110:   # timeout — fine, keep polling
+                if e.errno == 110:   # timeout — normal idle
                     continue
                 if e.errno == 19:    # ENODEV
                     break
                 continue
 
-            if data and self.ffplay and self.ffplay.stdin:
-                try:
-                    self.ffplay.stdin.write(data)
-                    self.total_bytes += len(data)
-                except (BrokenPipeError, ValueError):
-                    break
+            if data:
+                self.total_bytes  += len(data)
+                self.total_frames += count_frames_in_ts(data)
+                if self.ffplay and self.ffplay.stdin:
+                    try:
+                        self.ffplay.stdin.write(data)
+                    except (BrokenPipeError, ValueError):
+                        break
 
             now = time.time()
-            if now - last_t >= 1.0:
-                mbps = (self.total_bytes - last_bytes) * 8 / (now - last_t) / 1e6
+            dt = now - last_t
+            if dt >= 1.0:
+                mbps = (self.total_bytes  - last_bytes)  * 8 / dt / 1e6
+                fps  = (self.total_frames - last_frames) / dt
                 self.rx_rate.emit(mbps)
-                last_t, last_bytes = now, self.total_bytes
+                self.fps.emit(fps)
+                self.total_rx.emit(self.total_bytes, self.total_frames)
+                last_t, last_bytes, last_frames = now, self.total_bytes, self.total_frames
 
-        # Tell firmware to stop; tolerate failure during shutdown
         try: self.link.send_cmd(b'X')
+        except Exception: pass
+
+    def stop(self):
+        self.running = False
+
+
+class LogWorker(QThread):
+    """Tails the ESP32 UART log (/dev/ttyACM*) and emits one signal per line.
+
+    This is a *separate* USB device (JTAG/serial, 303a:1001) from the bulk
+    streamer (303a:4020), so it runs alongside the main USB link without
+    any endpoint-claim conflict. If pyserial isn't installed or the port
+    can't be opened (wrong path / permission), the worker emits one error
+    line and exits; the GUI keeps running.
+    """
+    line = pyqtSignal(str)
+
+    def __init__(self, port: str = "/dev/ttyACM2", baud: int = 115200):
+        super().__init__()
+        self.port = port
+        self.baud = baud
+        self.running = False
+
+    def run(self):
+        if serial is None:
+            self.line.emit("[log] pyserial not installed; console log disabled.")
+            return
+        try:
+            s = serial.Serial(self.port, self.baud, timeout=0.2)
+        except Exception as e:
+            self.line.emit(f"[log] cannot open {self.port}: {e}")
+            return
+        self.running = True
+        buf = b""
+        while self.running:
+            try:
+                d = s.read(4096)
+            except serial.SerialException as e:
+                self.line.emit(f"[log] read error: {e}")
+                break
+            if not d:
+                continue
+            buf += d
+            while b"\n" in buf:
+                ln, buf = buf.split(b"\n", 1)
+                try:
+                    self.line.emit(ln.decode("ascii", errors="replace").rstrip("\r"))
+                except Exception:
+                    pass
+        try: s.close()
         except Exception: pass
 
     def stop(self):
@@ -295,17 +399,31 @@ class MainWindow(QMainWindow):
         self.link = link
         self.pending = Config()
         self.stream: Optional[StreamWorker] = None
+        self.logger: Optional[LogWorker] = None
+
+        # "Current effective" values that live on the device — we mirror what
+        # we last sent so the stats panel can show the target bitrate / QP /
+        # GOP even though no wire-level readback exists.
+        self.eff = {
+            "bitrate_bps": 15_000_000,
+            "i_period":    30,
+            "min_qp":      18,
+            "max_qp":      40,
+            "isp_profile": -1,
+        }
 
         self.setWindowTitle("ESP32-P4 Bulk H.264 — Perceptual Tuner")
-        self.resize(QSize(760, 880))
+        self.resize(QSize(820, 960))
 
-        # Debounce timer: any slider change restarts it; timeout sends the packet
         self.debounce = QTimer(self)
         self.debounce.setSingleShot(True)
         self.debounce.timeout.connect(self._flush_pending)
 
         self._build_ui()
         self._build_statusbar()
+        self._build_log_dock()
+        self._refresh_effective_stats()
+        self._start_logger()
 
     # ---- UI construction ---------------------------------------------------
 
@@ -332,6 +450,44 @@ class MainWindow(QMainWindow):
         self.btn_apply_now.clicked.connect(self._flush_pending)
         top.addWidget(self.btn_apply_now, 0)
         outer.addLayout(top)
+
+        # Live stats panel — always visible above the tabs.
+        stats_grp = QGroupBox("Live Stream Stats")
+        sg = QGridLayout(stats_grp)
+        sg.setHorizontalSpacing(18)
+
+        def _stat(initial: str = "—") -> QLabel:
+            l = QLabel(initial)
+            f = l.font(); f.setPointSize(f.pointSize() + 2); f.setBold(True); l.setFont(f)
+            l.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            return l
+
+        self.lbl_stat_state   = _stat("IDLE")
+        self.lbl_stat_rx      = _stat("0.00 Mbps")
+        self.lbl_stat_fps     = _stat("0.0 fps")
+        self.lbl_stat_frames  = _stat("0 frames")
+        self.lbl_stat_bytes   = _stat("0 B")
+        self.lbl_stat_target  = _stat("15.0 Mbps @ GOP 30")
+        self.lbl_stat_qp      = _stat("QP [18–40]")
+        self.lbl_stat_isp     = _stat("Neutral")
+
+        # Two rows × four columns: label above each value
+        items = [
+            ("State",          self.lbl_stat_state),
+            ("RX rate",        self.lbl_stat_rx),
+            ("Delivered fps",  self.lbl_stat_fps),
+            ("Frames",         self.lbl_stat_frames),
+            ("Bytes",          self.lbl_stat_bytes),
+            ("Target bitrate", self.lbl_stat_target),
+            ("QP range",       self.lbl_stat_qp),
+            ("ISP",            self.lbl_stat_isp),
+        ]
+        for i, (name, w) in enumerate(items):
+            col, row = i % 4, (i // 4) * 2
+            cap = QLabel(name); cap.setStyleSheet("color: gray; font-size: 10px;")
+            sg.addWidget(cap, row,     col)
+            sg.addWidget(w,   row + 1, col)
+        outer.addWidget(stats_grp)
 
         # Tabs
         tabs = QTabWidget()
@@ -474,10 +630,69 @@ class MainWindow(QMainWindow):
     def _build_statusbar(self):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.lbl_rate = QLabel("RX: idle")
         self.lbl_conn = QLabel(f"USB {VID:04x}:{PID:04x}  connected")
-        self.status.addPermanentWidget(self.lbl_rate)
         self.status.addPermanentWidget(self.lbl_conn)
+
+    def _build_log_dock(self):
+        """Bottom dock: tails /dev/ttyACM2 UART log in a scrolling text view."""
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(4000)
+        mono = QFont("Monospace"); mono.setStyleHint(QFont.StyleHint.TypeWriter); mono.setPointSize(9)
+        self.log_view.setFont(mono)
+        self.log_view.setStyleSheet("background:#111; color:#ddd;")
+
+        # Toolbar inside the dock: port selector + clear + autoscroll toggle
+        bar = QHBoxLayout()
+        self.ed_log_port = QLineEdit("/dev/ttyACM2")
+        self.ed_log_port.setMaximumWidth(140)
+        btn_reopen = QPushButton("Reopen"); btn_reopen.clicked.connect(self._restart_logger)
+        btn_clear  = QPushButton("Clear");  btn_clear.clicked.connect(self.log_view.clear)
+        self.cb_autoscroll = QCheckBox("Auto-scroll"); self.cb_autoscroll.setChecked(True)
+        bar.addWidget(QLabel("UART port:")); bar.addWidget(self.ed_log_port)
+        bar.addWidget(btn_reopen); bar.addWidget(btn_clear); bar.addStretch(1)
+        bar.addWidget(self.cb_autoscroll)
+
+        holder = QWidget()
+        lh = QVBoxLayout(holder); lh.setContentsMargins(4, 4, 4, 4); lh.setSpacing(4)
+        lh.addLayout(bar)
+        lh.addWidget(self.log_view, 1)
+
+        dock = QDockWidget("Firmware log (UART)", self)
+        dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea
+                             | Qt.DockWidgetArea.TopDockWidgetArea)
+        dock.setWidget(holder)
+        dock.setMinimumHeight(220)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+
+    def _start_logger(self):
+        self.logger = LogWorker(self.ed_log_port.text().strip() or "/dev/ttyACM2")
+        self.logger.line.connect(self._append_log)
+        self.logger.start()
+
+    def _restart_logger(self):
+        if self.logger is not None:
+            self.logger.stop()
+            self.logger.wait(1500)
+        self._start_logger()
+
+    def _append_log(self, text: str):
+        # Color-code by ESP-IDF log prefix  I(nfo) W(arn) E(rror)
+        color = None
+        stripped = text.lstrip()
+        if stripped.startswith("E ") or "E (" in text[:8]:
+            color = "#ff7070"
+        elif stripped.startswith("W ") or "W (" in text[:8]:
+            color = "#ffcc55"
+        if color:
+            esc = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            self.log_view.appendHtml(f'<span style="color:{color}">{esc}</span>')
+        else:
+            self.log_view.appendPlainText(text)
+
+        if self.cb_autoscroll.isChecked():
+            sb = self.log_view.verticalScrollBar()
+            sb.setValue(sb.maximum())
 
     # ---- UI helpers --------------------------------------------------------
 
@@ -546,11 +761,19 @@ class MainWindow(QMainWindow):
 
     def _flush_pending(self):
         """Called after debounce expires — sends the current pending config."""
+        # Snapshot what's being applied so the stats panel can show it.
+        if self.pending.bitrate_bps != KEEP_U32: self.eff["bitrate_bps"] = self.pending.bitrate_bps
+        if self.pending.i_period    != KEEP_U16: self.eff["i_period"]    = self.pending.i_period
+        if self.pending.min_qp      != KEEP_U8:  self.eff["min_qp"]      = self.pending.min_qp
+        if self.pending.max_qp      != KEEP_U8:  self.eff["max_qp"]      = self.pending.max_qp
+        if self.pending.isp_profile != KEEP_I8:  self.eff["isp_profile"] = self.pending.isp_profile
+
         payload = b'C' + self.pending.pack()
         try:
             self.link.send_cmd(payload)
             self.status.showMessage(f"Sent {len(payload)} B config", 1500)
             self.pending.clear()
+            self._refresh_effective_stats()
         except usb.core.USBError as e:
             self.status.showMessage(f"USB send failed: {e}", 4000)
 
@@ -560,25 +783,52 @@ class MainWindow(QMainWindow):
         if self.stream is None:
             self.stream = StreamWorker(self.link)
             self.stream.rx_rate.connect(self._on_rx_rate)
+            self.stream.fps.connect(self._on_fps)
+            self.stream.total_rx.connect(self._on_totals)
             self.stream.start_ffplay()
             self.stream.start()
             self.btn_ffplay.setText("■  Stop streaming")
+            self.lbl_stat_state.setText("STREAMING")
+            self.lbl_stat_state.setStyleSheet("color:#55dd55;")
         else:
             self.stream.stop()
             self.stream.stop_ffplay()
             self.stream.wait(3000)
             self.stream = None
             self.btn_ffplay.setText("▶  Start streaming + ffplay")
-            self.lbl_rate.setText("RX: idle")
+            self.lbl_stat_state.setText("IDLE"); self.lbl_stat_state.setStyleSheet("")
+            self.lbl_stat_rx.setText("0.00 Mbps")
+            self.lbl_stat_fps.setText("0.0 fps")
 
     def _on_rx_rate(self, mbps: float):
-        self.lbl_rate.setText(f"RX: {mbps:.2f} Mbps")
+        self.lbl_stat_rx.setText(f"{mbps:.2f} Mbps")
+
+    def _on_fps(self, fps: float):
+        self.lbl_stat_fps.setText(f"{fps:.1f} fps")
+
+    def _on_totals(self, bytes_total: int, frames_total: int):
+        mb = bytes_total / (1024 * 1024)
+        self.lbl_stat_bytes.setText(f"{mb:.2f} MB" if mb >= 1 else f"{bytes_total} B")
+        self.lbl_stat_frames.setText(f"{frames_total} frames")
+
+    def _refresh_effective_stats(self):
+        """Called after each config flush — mirrors what we just sent."""
+        br_mbps = self.eff["bitrate_bps"] / 1e6
+        self.lbl_stat_target.setText(f"{br_mbps:.1f} Mbps @ GOP {self.eff['i_period']}")
+        self.lbl_stat_qp.setText(f"QP [{self.eff['min_qp']}–{self.eff['max_qp']}]")
+        isp_names = dict(ISP_PROFILES)
+        # Reverse lookup: index → name
+        name = next((n for n, i in ISP_PROFILES if i == self.eff["isp_profile"]), "?")
+        self.lbl_stat_isp.setText(name.split(" ")[0])
 
     def closeEvent(self, event):
         if self.stream is not None:
             self.stream.stop()
             self.stream.stop_ffplay()
             self.stream.wait(2000)
+        if self.logger is not None:
+            self.logger.stop()
+            self.logger.wait(1000)
         event.accept()
 
 
