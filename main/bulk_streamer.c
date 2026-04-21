@@ -406,6 +406,24 @@ static void apply_bulk_config(const bulk_config_t *cfg)
         float gr = (cfg->demosaic_grad_ratio_x100 != 0) ? cfg->demosaic_grad_ratio_x100 / 100.0f : 1.0f;
         camera_isp_set_demosaic(cfg->demosaic_enable != 0, gr);
     }
+
+    /* ---- Tier B: FPS + crop resolution ---- */
+    if (cfg->target_fps != 0) {
+        encoder_pipeline_set_fps(cfg->target_fps);
+    }
+
+    if (cfg->crop_mode != 0) {
+        esp_err_t r = encoder_pipeline_set_crop(cfg->crop_mode);
+        if (r == ESP_ERR_NOT_SUPPORTED && s_state == STATE_STREAMING) {
+            /* Encoder format can only change via hw_stop()+hw_start(); do a
+             * detach/attach bounce. This stream pauses ~200-400 ms while the
+             * camera+encoder restart. force-IDR on attach keeps ffplay happy. */
+            ESP_LOGI(TAG, "bouncing pipeline to apply crop_mode=%u", cfg->crop_mode);
+            encoder_pipeline_detach(&s_consumer);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            encoder_pipeline_attach(&s_consumer);
+        }
+    }
 }
 
 /*---------------------------------------------------------------------------
@@ -451,7 +469,13 @@ static void bulk_streamer_task(void *arg)
                 } else {
                     ESP_LOGE(TAG, "encoder_pipeline_attach failed: %s", esp_err_to_name(err));
                 }
+            } else {
+                ESP_LOGI(TAG, "'P' received while already streaming — forcing IDR for new consumer");
             }
+            /* Always force IDR: fresh hw_start() produces one naturally on the
+             * first frame, but a re-issued 'P' while streaming needs an explicit
+             * poke so the new consumer can decode without waiting a full GOP. */
+            encoder_pipeline_force_idr();
         }
 
         /* Stop */

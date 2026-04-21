@@ -64,7 +64,10 @@ typedef struct __attribute__((packed)) {
     uint8_t  demosaic_enable;           /* 0xFF = keep */
     uint16_t demosaic_grad_ratio_x100;  /* 0 = keep */
 
-    uint8_t  reserved[3];            /* future-proofing; explicit tail padding */
+    /* Pipeline runtime knobs (previously reserved bytes) */
+    uint8_t  target_fps;      /* 0 = keep, 1..30 = target fps (Bresenham frame-skip in pipeline task). Native sensor fps is 30. */
+    uint8_t  crop_mode;       /* 0 = keep, 1=1920x1080 native, 2=1280x720, 3=960x540, 4=640x480 — software center-crop YUV420 + encoder bounce */
+    uint8_t  reserved[1];     /* keeps struct at 65 bytes */
 } bulk_config_t;
 
 _Static_assert(sizeof(bulk_config_t) == 65, "bulk_config_t must be exactly 65 bytes");

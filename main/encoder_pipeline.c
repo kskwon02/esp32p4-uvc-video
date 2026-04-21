@@ -29,6 +29,7 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -42,7 +43,7 @@ static const char *TAG = "enc_pipeline";
  *--------------------------------------------------------------------------*/
 
 #define EP_MAX_CONSUMERS  4
-#define EP_TASK_STACK     (6 * 1024)
+#define EP_TASK_STACK     (8 * 1024)
 #define EP_TASK_PRIO      23
 #define EP_TASK_CPU       0
 
@@ -69,6 +70,49 @@ static uint32_t s_enc_bitrate  = CONFIG_BULK_H264_BITRATE;
 static uint16_t s_enc_i_period = CONFIG_BULK_H264_I_PERIOD;
 static uint8_t  s_enc_min_qp   = CONFIG_BULK_H264_MIN_QP;
 static uint8_t  s_enc_max_qp   = CONFIG_BULK_H264_MAX_QP;
+
+/* Tier B: frame-rate + ISP-native resolution via OV5647 multi-mode select.
+ *
+ * The OV5647 sensor driver publishes 5 register-table modes (see
+ * esp_cam_sensor/sensors/ov5647/ov5647.c). The one active at any moment
+ * is picked at VIDIOC_S_FMT time. Each mode has its own native fps, so
+ * s_native_fps tracks whatever the active mode publishes; the frame-skip
+ * accumulator uses that as its denominator.
+ *
+ * s_target_fps is what we emit — Bresenham accumulator drops frames
+ * evenly when target < native. Updated live, no HW restart. */
+
+static uint8_t  s_native_fps       = 50;    /* updated in hw_start from active mode */
+static uint8_t  s_target_fps       = 25;
+static int      s_fps_acc          = 0;
+
+static uint8_t  s_resolution_mode  = 3;          /* 3 = 800x800 RAW8 50fps */
+static uint16_t s_active_w         = 800;
+static uint16_t s_active_h         = 800;
+
+typedef struct { uint16_t w, h; uint8_t fps; const char *label; } resolution_mode_t;
+
+/* Must stay in sync with tune_gui.py RESOLUTION_MODES and the
+ * CONFIG_CAMERA_OV5647_MIPI_* flags compiled into the sensor driver. */
+static const resolution_mode_t s_resolutions[] = {
+    [1] = { 1920, 1080, 30, "1920x1080 RAW10 30fps" },
+    [2] = { 1280,  960, 45, "1280x960 RAW10 binning 45fps" },
+    [3] = {  800,  800, 50, "800x800 RAW8 50fps" },
+    [4] = {  800,  640, 50, "800x640 RAW8 50fps" },
+    [5] = {  800, 1280, 50, "800x1280 RAW8 50fps (portrait)" },
+};
+#define RESOLUTION_MODE_COUNT (sizeof(s_resolutions) / sizeof(s_resolutions[0]))
+
+static inline void resolution_mode_to_dims(uint8_t mode, uint16_t *w, uint16_t *h)
+{
+    if (mode >= 1 && mode < RESOLUTION_MODE_COUNT && s_resolutions[mode].w != 0) {
+        *w = s_resolutions[mode].w;
+        *h = s_resolutions[mode].h;
+    } else {
+        *w = CAMERA_CAPTURE_WIDTH;
+        *h = CAMERA_CAPTURE_HEIGHT;
+    }
+}
 
 /*---------------------------------------------------------------------------
  * Keyframe detection
@@ -107,18 +151,54 @@ static esp_err_t hw_start(void)
     s_enc.h264_min_qp   = (int)s_enc_min_qp;
     s_enc.h264_max_qp   = (int)s_enc_max_qp;
 
+    /* Refresh native fps from the resolution table so the Bresenham
+     * frame-skip uses the correct denominator for this mode. */
+    if (s_resolution_mode >= 1 && s_resolution_mode < RESOLUTION_MODE_COUNT &&
+        s_resolutions[s_resolution_mode].fps != 0) {
+        s_native_fps = s_resolutions[s_resolution_mode].fps;
+    } else {
+        s_native_fps = 30;
+    }
+    if (s_target_fps > s_native_fps) s_target_fps = s_native_fps;
+
+    /* Ask the ISP for the target resolution via VIDIOC_S_FMT. If the
+     * driver rejects the ask (e.g. a Kconfig flag wasn't enabled, or
+     * the ISP can't handle a RAW8 mode), we fall back to native. */
     esp_err_t ret = camera_start(&s_cam,
-                                 CAMERA_CAPTURE_WIDTH,
-                                 CAMERA_CAPTURE_HEIGHT,
+                                 s_active_w,
+                                 s_active_h,
                                  V4L2_PIX_FMT_YUV420);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "camera_start failed: %s", esp_err_to_name(ret));
-        return ret;
+        ESP_LOGW(TAG, "camera_start %ux%u failed — ISP/CSI driver does not support "
+                      "this resolution; falling back to native %dx%d",
+                 (unsigned)s_active_w, (unsigned)s_active_h,
+                 CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT);
+        s_active_w        = CAMERA_CAPTURE_WIDTH;
+        s_active_h        = CAMERA_CAPTURE_HEIGHT;
+        s_resolution_mode = 1;
+        ret = camera_start(&s_cam,
+                           s_active_w, s_active_h,
+                           V4L2_PIX_FMT_YUV420);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "camera_start %dx%d (native fallback) also failed: %s",
+                     CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT, esp_err_to_name(ret));
+            return ret;
+        }
+    }
+
+    /* Snap s_active_w/h to what the driver actually gave us (handles the
+     * cooperative case where S_FMT succeeds but returns different dims). */
+    if (s_cam.width != s_active_w || s_cam.height != s_active_h) {
+        ESP_LOGW(TAG, "driver negotiated %lux%lu (requested %ux%u) — encoder will match",
+                 (unsigned long)s_cam.width, (unsigned long)s_cam.height,
+                 (unsigned)s_active_w, (unsigned)s_active_h);
+        s_active_w = (uint16_t)s_cam.width;
+        s_active_h = (uint16_t)s_cam.height;
     }
 
     ret = encoder_start(&s_enc,
-                        CAMERA_CAPTURE_WIDTH,
-                        CAMERA_CAPTURE_HEIGHT,
+                        s_active_w,
+                        s_active_h,
                         V4L2_PIX_FMT_YUV420);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "encoder_start failed: %s", esp_err_to_name(ret));
@@ -126,9 +206,14 @@ static esp_err_t hw_start(void)
         return ret;
     }
 
+    /* Reset frame-skip accumulator so a new stream always emits its first frame */
+    s_fps_acc = 0;
+
     s_hw_running = true;
-    ESP_LOGI(TAG, "Pipeline started: %dx%d H.264 %ubps GOP=%u QP[%u-%u]",
-             CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT,
+    ESP_LOGI(TAG, "Pipeline started: %ux%u (crop_mode=%u) @ %u fps (native=%u) "
+                  "H.264 %ubps GOP=%u QP[%u-%u]",
+             (unsigned)s_active_w, (unsigned)s_active_h, (unsigned)s_resolution_mode,
+             (unsigned)s_target_fps, (unsigned)s_native_fps,
              (unsigned)s_enc_bitrate, (unsigned)s_enc_i_period,
              (unsigned)s_enc_min_qp, (unsigned)s_enc_max_qp);
     return ESP_OK;
@@ -182,7 +267,21 @@ static void pipeline_task(void *arg)
                 continue;
             }
 
-            /* Encode the raw frame to H.264 */
+            /* Bresenham frame-skip: accumulator advances by target_fps per
+             * native-fps tick; emit only when it would overflow native_fps.
+             * Evenly-spaced keeps vs. drops without floating point. */
+            uint8_t tfps = s_target_fps;
+            if (tfps == 0 || tfps > s_native_fps) tfps = s_native_fps;
+            s_fps_acc += tfps;
+            if (s_fps_acc < s_native_fps) {
+                /* Skip this frame — just return the camera buffer and move on. */
+                camera_enqueue(&s_cam, buf_idx);
+                continue;
+            }
+            s_fps_acc -= s_native_fps;
+
+            /* Encode the ISP output directly — camera was negotiated at
+             * s_active_w/h so no software crop is needed. */
             uint8_t  *enc_buf = NULL;
             uint32_t  enc_len = 0;
             esp_err_t ret = encoder_encode(&s_enc,
@@ -257,6 +356,9 @@ esp_err_t encoder_pipeline_init(void)
         ESP_LOGE(TAG, "Failed to create run semaphore");
         return ESP_ERR_NO_MEM;
     }
+
+    /* No software crop buffer — ISP produces the target resolution directly
+     * via VIDIOC_S_FMT negotiation. */
 
     /* Open camera and encoder devices once (device nodes stay open) */
     esp_err_t ret = camera_open(&s_cam);
@@ -379,6 +481,19 @@ esp_err_t encoder_pipeline_set_params(uint32_t bitrate_bps,
     if (min_qp    != 0xFF) s_enc_min_qp  = min_qp;
     if (max_qp    != 0xFF) s_enc_max_qp  = max_qp;
 
+    /* HW encoder (esp_h264_enc_hw_new) rejects min_qp > max_qp with
+     * "Invalid h264 QP parameter" → STREAMON fails on every subsequent
+     * Stop→Start. Also clamp to the H.264 valid range [1..51]. */
+    if (s_enc_min_qp < 1)  s_enc_min_qp = 1;
+    if (s_enc_max_qp > 51) s_enc_max_qp = 51;
+    if (s_enc_min_qp > s_enc_max_qp) {
+        ESP_LOGW(TAG, "QP invalid (min=%u > max=%u); swapping to keep encoder happy",
+                 (unsigned)s_enc_min_qp, (unsigned)s_enc_max_qp);
+        uint8_t t = s_enc_min_qp;
+        s_enc_min_qp = s_enc_max_qp;
+        s_enc_max_qp = t;
+    }
+
     ESP_LOGI(TAG, "set_params: bitrate=%u gop=%u qp[%u-%u]%s",
              (unsigned)s_enc_bitrate, (unsigned)s_enc_i_period,
              (unsigned)s_enc_min_qp,  (unsigned)s_enc_max_qp,
@@ -423,4 +538,65 @@ void encoder_pipeline_get_params(uint32_t *bitrate_bps,
     if (i_period)    *i_period    = s_enc_i_period;
     if (min_qp)      *min_qp      = s_enc_min_qp;
     if (max_qp)      *max_qp      = s_enc_max_qp;
+}
+
+esp_err_t encoder_pipeline_force_idr(void)
+{
+    if (!s_hw_running) {
+        /* No encoder instance to poke yet — next hw_start() produces an IDR
+         * naturally as its first output, so nothing to do. */
+        return ESP_OK;
+    }
+    struct v4l2_control ctrl = {
+        .id    = V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
+        .value = 1,
+    };
+    if (ioctl(s_enc.m2m_fd, VIDIOC_S_CTRL, &ctrl) != 0) {
+        ESP_LOGW(TAG, "force IDR failed: errno=%d (driver may not support it)", errno);
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "force IDR requested — next AU will be SPS+PPS+IDR");
+    return ESP_OK;
+}
+
+esp_err_t encoder_pipeline_set_fps(uint8_t target_fps)
+{
+    if (target_fps < 1)        target_fps = 1;
+    if (target_fps > s_native_fps) target_fps = s_native_fps;
+    s_target_fps = target_fps;
+    /* Reset the accumulator so the new rate takes effect from a clean edge. */
+    s_fps_acc = 0;
+    ESP_LOGI(TAG, "target fps = %u (native=%u, live)", target_fps, s_native_fps);
+    return ESP_OK;
+}
+
+esp_err_t encoder_pipeline_set_crop(uint8_t crop_mode)
+{
+    if (crop_mode < 1 || crop_mode > 4) {
+        ESP_LOGW(TAG, "invalid crop_mode=%u (valid 1..4)", crop_mode);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (crop_mode == s_resolution_mode) {
+        ESP_LOGI(TAG, "resolution_mode already %u — no change", crop_mode);
+        return ESP_OK;
+    }
+
+    s_resolution_mode = crop_mode;
+    resolution_mode_to_dims(crop_mode, &s_active_w, &s_active_h);
+    ESP_LOGI(TAG, "crop_mode set to %u (%ux%u); pipeline bounce required",
+             crop_mode, s_active_w, s_active_h);
+
+    /* Encoder format (VIDIOC_S_FMT) is fixed at encoder_start() — changing
+     * the dimensions requires a full hw_stop()+hw_start() cycle. Signal to
+     * the caller (bulk_streamer) that it should bounce the pipeline. */
+    if (s_hw_running) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return ESP_OK;
+}
+
+void encoder_pipeline_get_resolution(uint16_t *width, uint16_t *height)
+{
+    if (width)  *width  = s_active_w;
+    if (height) *height = s_active_h;
 }

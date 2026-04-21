@@ -78,3 +78,35 @@ void encoder_pipeline_get_params(uint32_t *bitrate_bps,
                                  uint16_t *i_period,
                                  uint8_t *min_qp,
                                  uint8_t *max_qp);
+
+/* Request the next encoded AU to be an IDR (keyframe) via
+ * V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME. Used on 'P' so new consumers
+ * can start decoding immediately instead of waiting up to one full
+ * GOP for the next natural IDR.
+ *
+ * Returns ESP_OK if requested (or if HW isn't running — no-op).
+ * Returns ESP_FAIL if the ioctl failed. */
+esp_err_t encoder_pipeline_force_idr(void);
+
+/* Set the target frame rate. Valid range 1..30 fps; anything higher is
+ * clamped to 30 (the sensor native). Uses a Bresenham-style accumulator
+ * in the pipeline task to evenly distribute dropped frames.
+ *
+ * No HW restart — applies on the next capture loop iteration. */
+esp_err_t encoder_pipeline_set_fps(uint8_t target_fps);
+
+/* Set the output resolution via center-crop from the native 1920x1080
+ * sensor output. Valid crop_mode:
+ *   1 = 1920x1080 (native, no crop)
+ *   2 = 1280x720
+ *   3 = 960x540
+ *   4 = 640x480
+ *
+ * When the pipeline is running, returns ESP_ERR_NOT_SUPPORTED and the
+ * caller MUST bounce (detach+attach) because the H.264 encoder format
+ * is negotiated only at VIDIOC_S_FMT time. When not running, updates
+ * the active dimensions for the next hw_start() and returns ESP_OK. */
+esp_err_t encoder_pipeline_set_crop(uint8_t crop_mode);
+
+/* Current active encoding dimensions (for stats/UI feedback). */
+void encoder_pipeline_get_resolution(uint16_t *width, uint16_t *height);

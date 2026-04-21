@@ -7,3 +7,5 @@ dependencies.lock
 .vscode/
 .cache/
 tools/bulk_ts_client
+# Added by code-review-graph
+.code-review-graph/

@@ -372,8 +372,20 @@ static const uint8_t s_gamma_srgb_y[16] = {
 void camera_apply_isp_profile(int profile_idx)
 {
     if (profile_idx < 0) {
-        ESP_LOGI(TAG, "ISP profile: NEUTRAL — no CCM/WB/gamma/sharpen/BF/demosaic "
-                      "overrides (driver defaults only)");
+        ESP_LOGI(TAG, "ISP profile: NEUTRAL — disabling all ISP overrides, "
+                      "restoring driver defaults");
+        /* Actively disable every ISP block so switching Daylight→Neutral
+         * actually restores a clean baseline (rather than leaving whatever
+         * the previous profile installed). Identity-CCM and 1.0 gains are
+         * the sane 'off' values; the enable=false flag is what the driver
+         * honours. */
+        static const float identity_ccm[9] = {1.0f,0,0, 0,1.0f,0, 0,0,1.0f};
+        camera_isp_set_ccm    (false, identity_ccm);
+        camera_isp_set_wb     (false, 1.0f, 1.0f);
+        camera_isp_set_gamma  (false, s_gamma_srgb_y);
+        camera_isp_set_sharpen(false, 40, 10, 1.5f, 0.5f);
+        camera_isp_set_bf     (false, 8);
+        camera_isp_set_demosaic(false, 1.0f);
         return;
     }
     if (profile_idx >= ISP_NUM_PROFILES) {
